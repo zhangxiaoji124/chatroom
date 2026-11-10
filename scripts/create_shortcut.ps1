@@ -1,8 +1,13 @@
-$desktop = [Environment]::GetFolderPath("Desktop")
+$ErrorActionPreference = "Stop"
+$desktop = [Environment]::GetFolderPath("DesktopDirectory")
 $shortcutPath = Join-Path $desktop "Chatroom 极客聊天室.lnk"
-$targetPath = "D:\chatroom\build\ChatroomApp.exe"
-$iconPath = "D:\chatroom\web\favicon.ico"
-$workDir = "D:\chatroom"
+$workDir = Split-Path -Parent $PSScriptRoot
+$targetPath = Join-Path $workDir "build\ChatroomApp.exe"
+$iconPath = Join-Path $workDir "web\favicon.ico"
+
+if (-not (Test-Path -LiteralPath $targetPath -PathType Leaf)) {
+    throw "未找到桌面启动器 $targetPath，请先构建 ChatroomApp.exe。"
+}
 
 $ws = New-Object -ComObject WScript.Shell
 $shortcut = $ws.CreateShortcut($shortcutPath)
@@ -12,8 +17,4 @@ $shortcut.IconLocation = "$iconPath,0"
 $shortcut.Description = "Chatroom 极客实时聊天室桌面客户端"
 $shortcut.Save()
 
-if (Test-Path $shortcutPath) {
-    Write-Host "[成功] 桌面快捷方式已创建: $shortcutPath"
-} else {
-    Write-Host "[失败] 快捷方式未生成"
-}
+Write-Host "[成功] 桌面快捷方式已创建: $shortcutPath"

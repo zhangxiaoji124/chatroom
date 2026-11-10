@@ -11,10 +11,7 @@ Chatroom User & Password Management Tool
     python scripts/manage_users.py reset <username> <new_password>
     例: python scripts/manage_users.py reset zhangxiaoji 123456
 
-    # 3. 添加新账号
-    python scripts/manage_users.py add <username> <password>
-
-    # 4. 一键清理自动化测试生成的临时账号 (保留自定义账号)
+    # 3. 一键清理自动化测试生成的临时账号 (保留自定义账号)
     python scripts/manage_users.py clean-tests
 """
 
@@ -33,15 +30,22 @@ ROOT = os.path.dirname(HERE)
 USERS_JSON = os.path.join(ROOT, "data", "users.json")
 DB_PATH = os.path.join(ROOT, "data", "chatroom.db")
 SERVER_API = "http://127.0.0.1:8080"
+ADMIN_TOKEN = os.environ.get("CHATROOM_ADMIN_TOKEN", "").strip()
+
+PBKDF2_ITERATIONS = 120_000
+
 
 def hash_pw(password, salt):
-    return hashlib.sha256((password + salt).encode("utf-8")).hexdigest()
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERATIONS
+    ).hex()
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${digest}"
 
 def list_users():
     print("=" * 105)
     print("                              CHATROOM 注册用户与密保列表")
     print("=" * 105)
-    print(f"{'用户名':<22} | {'注册时间':<19} | {'密保恢复码':<16} | 密码加密状态")
+    print(f"{'用户名':<22} | {'注册时间':<19} | {'恢复码状态':<16} | 密码加密状态")
     print("-" * 105)
 
     users = []
@@ -76,37 +80,44 @@ def list_users():
 
     for u in users:
         created = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(u.get("created_at", 0) / 1000)) if u.get("created_at") else "-"
-        rec_key = u.get("recovery_key") or "--"
-        status = "SHA-256加盐安全保护 (不可逆)"
-        print(f"{u.get('username', ''):<22} | {created:<19} | {rec_key:<16} | {status}")
+        recovery_value = u.get("recovery_key") or ""
+        recovery_status = "已设置（仅存哈希）" if recovery_value.startswith("sha256$") else (
+            "旧版明文，使用后升级" if recovery_value else "--"
+        )
+        password_hash = u.get("password_hash") or ""
+        status = "PBKDF2-SHA256" if password_hash.startswith("pbkdf2_sha256$") else "旧版哈希，登录后升级"
+        print(f"{u.get('username', ''):<22} | {created:<19} | {recovery_status:<16} | {status}")
     print("=" * 105)
     print(f"总计账号数: {len(users)}")
-    print("\n💡 提示: 密码采用加盐单向哈希加密，数据库管理员亦无法反查明文。")
+    print("\n💡 提示: 密码采用 PBKDF2-SHA256；恢复码仅保存哈希，注册时只展示一次。")
     print("       如需登录指定账号，可直接运行: python scripts/manage_users.py reset <用户名> <新密码>")
 
 def reset_password(username, new_password):
-    if len(new_password) < 3:
-        print("错误: 密码长度至少需要 3 位")
+    if len(new_password) < 8:
+        print("错误: 密码长度至少需要 8 位")
         return False
 
     # 1. 优先尝试通过服务端 API 重置 (如果服务端正在运行)
     try:
+        headers = {"Content-Type": "application/json"}
+        if ADMIN_TOKEN:
+            headers["X-Admin-Token"] = ADMIN_TOKEN
         req = urllib.request.Request(
             f"{SERVER_API}/api/admin/reset_password",
             data=json.dumps({"username": username, "new_password": new_password}).encode("utf-8"),
-            headers={"Content-Type": "application/json"}
+            headers=headers
         )
         with urllib.request.urlopen(req, timeout=2) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             if data.get("status") == "ok":
-                print(f"✅ 成功通过服务端 API 将用户 [{username}] 密码重置为: {new_password}")
+                print(f"✅ 成功通过服务端 API 重置用户 [{username}] 的密码")
                 return True
     except Exception:
         pass
 
     # 2. 如果服务未启动或 API 失败，直接更新 users.json 与 SQLite
     found = False
-    salt = secrets.token_hex(8)
+    salt = secrets.token_hex(16)
     pw_hash = hash_pw(new_password, salt)
     now = int(time.time() * 1000)
 
@@ -139,8 +150,7 @@ def reset_password(username, new_password):
             print(f"更新 SQLite 失败: {e}")
 
     if found:
-        print(f"✅ 成功将用户 [{username}] 的密码重置为: {new_password}")
-        print(f"👉 现在可以用账号: {username}，密码: {new_password} 登录聊天室。")
+        print(f"✅ 成功重置用户 [{username}] 的密码")
         return True
     else:
         print(f"❌ 未找到用户名为 [{username}] 的账号。")

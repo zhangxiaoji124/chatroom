@@ -163,6 +163,31 @@ def main():
         if received_by_bob:
             check(received_by_bob.get("from") == "ClusterAlice", "消息发送者正确显示为 ClusterAlice")
 
+        # 同一 msg_id 重试只返回 ACK，不再向本机或其他节点广播。
+        idempotent_id = f"msg_{int(time.time()*1000)}_idempotent"
+        idempotent_frame = {
+            "type": "chat",
+            "text": "idempotent cluster delivery",
+            "msg_id": idempotent_id,
+        }
+        ws_alice.send(json.dumps(idempotent_frame))
+        first_delivery = recv_until(
+            ws_bob, lambda f: f.get("msg_id") == idempotent_id, timeout=3.0)
+        check(first_delivery is not None, "首次发送的幂等消息成功跨节点投递")
+
+        ws_alice.send(json.dumps(idempotent_frame))
+        duplicate_ack = recv_until(
+            ws_alice,
+            lambda f: f.get("type") == "ack"
+            and f.get("msg_id") == idempotent_id
+            and f.get("duplicate") is True,
+            timeout=2.0,
+        )
+        check(duplicate_ack is not None, "重复 msg_id 返回幂等 ACK")
+        duplicate_delivery = recv_until(
+            ws_bob, lambda f: f.get("msg_id") == idempotent_id, timeout=0.8)
+        check(duplicate_delivery is None, "重复 msg_id 不会向其他节点二次广播")
+
         # ===== 测试 4: 跨节点私聊 (DM) 定向投递 =====
         print("\n--- 测试 4: 跨节点私聊 (DM) 定向投递 (Node 2 -> Node 1) ---")
         dm_text = "Secret private message across cluster nodes"

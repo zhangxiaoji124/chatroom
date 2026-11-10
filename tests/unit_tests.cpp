@@ -5,11 +5,17 @@
 #include "chat/ws_handler.hpp"
 #include "chat/storage.hpp"
 #include "chat/rate_limiter.hpp"
+#include "chat/cluster_manager.hpp"
+#include <sqlite3.h>
 
 #include <cassert>
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <thread>
+#include <chrono>
 #include <vector>
 
 using namespace chat;
@@ -109,9 +115,19 @@ static void test_user_accounts_and_tokens() {
 
     std::string err;
     // 注册账号
-    CHECK(um.register_account("DevUser", "secret123", err));
+    std::string recovery_key;
+    CHECK(um.register_account("DevUser", "secret123", err, &recovery_key));
     CHECK(um.account_count() == 1);
     CHECK(um.has_account("DevUser"));
+    CHECK(recovery_key.rfind("REC-", 0) == 0);
+    CHECK(um.get_recovery_key("DevUser").empty());
+    const auto accounts = um.all_accounts();
+    CHECK(accounts.size() == 1);
+    if (accounts.size() == 1) {
+        CHECK(accounts[0].password_hash.rfind("pbkdf2_sha256$", 0) == 0);
+        CHECK(accounts[0].recovery_key.rfind("sha256$", 0) == 0);
+        CHECK(accounts[0].recovery_key.find(recovery_key) == std::string::npos);
+    }
 
     // 重复注册拒绝
     CHECK(!um.register_account("DevUser", "otherpass", err));
@@ -121,6 +137,16 @@ static void test_user_accounts_and_tokens() {
 
     // 密码错误拒绝
     CHECK(!um.authenticate_account("DevUser", "wrongpass", err));
+
+    // 恢复码可以容忍大小写和横线差异，但错误值必须拒绝。
+    CHECK(!um.verify_and_reset_password("DevUser", "REC-WRONG-KEY", "newsecret456", err));
+    std::string flexible_key = recovery_key;
+    flexible_key.erase(std::remove(flexible_key.begin(), flexible_key.end(), '-'), flexible_key.end());
+    std::transform(flexible_key.begin(), flexible_key.end(), flexible_key.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    CHECK(um.verify_and_reset_password("DevUser", flexible_key, "newsecret456", err));
+    CHECK(!um.authenticate_account("DevUser", "secret123", err));
+    CHECK(um.authenticate_account("DevUser", "newsecret456", err));
 
     // Token 签发与校验
     std::string token = um.issue_token("DevUser");
@@ -173,11 +199,65 @@ static void test_storage_search_and_recall() {
     std::filesystem::remove(db_file, ec);
     StorageManager sm(db_file);
     CHECK(sm.init());
+    CHECK(sm.schema_version() == 7);
+    UserAccount disposable{
+        .username = "DeleteMe",
+        .password_hash = "hash",
+        .salt = "salt",
+        .created_at = now_ms(),
+        .last_login = now_ms(),
+        .recovery_key = "sha256$hash"
+    };
+    CHECK(sm.save_user(disposable));
+    CHECK(sm.get_user("DeleteMe").has_value());
+    CHECK(sm.delete_user("DeleteMe"));
+    CHECK(!sm.get_user("DeleteMe").has_value());
 
     json m1{{"type", "chat"}, {"from", "Alice"}, {"text", "Hello world and Antigravity"}, {"ts", now_ms()}, {"msg_id", "m_1"}};
     json m2{{"type", "chat"}, {"from", "Bob"}, {"text", "Hi Alice from C++20"}, {"ts", now_ms()}, {"msg_id", "m_2"}};
     sm.save_message(m1, 1);
     sm.save_message(m2, 1);
+    CHECK(sm.message_count() == 2);
+    CHECK(sm.save_message(m1, 1));
+    CHECK(sm.message_count() == 2);
+    CHECK(sm.duplicate_message_count() == 1);
+
+    StorageManager::ClusterOutboxRecord outbox{
+        "event_1", "http://127.0.0.1:9999",
+        json{{"event_id", "event_1"}, {"type", "chat"}}.dump(),
+        0, now_ms(), now_ms()};
+    CHECK(sm.enqueue_cluster_outbox(outbox));
+    CHECK(sm.cluster_outbox_count() == 1);
+    auto pending = sm.load_cluster_outbox();
+    CHECK(pending.size() == 1);
+    CHECK(pending[0].event_id == "event_1");
+    CHECK(sm.reschedule_cluster_outbox("event_1", "http://127.0.0.1:9999", 2, now_ms() + 500));
+    pending = sm.load_cluster_outbox();
+    CHECK(pending.size() == 1 && pending[0].attempt_count == 2);
+    CHECK(sm.complete_cluster_outbox("event_1", "http://127.0.0.1:9999"));
+    CHECK(sm.cluster_outbox_count() == 0);
+
+    json m3{{"type", "chat"}, {"from", "Carol"}, {"text", "atomic outbox"},
+            {"ts", now_ms()}, {"msg_id", "m_atomic"}};
+    const int64_t outbox_now = now_ms();
+    std::vector<StorageManager::ClusterOutboxRecord> atomic_records{
+        {"event_atomic", "http://127.0.0.1:9001", "{\"event_id\":\"event_atomic\"}", 0, outbox_now, outbox_now},
+        {"event_atomic", "http://127.0.0.1:9002", "{\"event_id\":\"event_atomic\"}", 0, outbox_now, outbox_now},
+    };
+    bool inserted = false;
+    CHECK(sm.save_message_with_outbox(m3, 1, atomic_records, &inserted));
+    CHECK(inserted);
+    CHECK(sm.message_count() == 3);
+    CHECK(sm.cluster_outbox_count() == 2);
+    std::vector<StorageManager::ClusterOutboxRecord> duplicate_records{
+        {"should_not_exist", "http://127.0.0.1:9003", "{}", 0, outbox_now, outbox_now}};
+    CHECK(sm.save_message_with_outbox(m3, 1, duplicate_records, &inserted));
+    CHECK(!inserted);
+    CHECK(sm.message_count() == 3);
+    CHECK(sm.cluster_outbox_count() == 2);
+    CHECK(sm.complete_cluster_outbox("event_atomic", "http://127.0.0.1:9001"));
+    CHECK(sm.complete_cluster_outbox("event_atomic", "http://127.0.0.1:9002"));
+    CHECK(sm.cluster_outbox_count() == 0);
 
     // 全文搜索测试
     auto r1 = sm.search_messages("Antigravity");
@@ -194,14 +274,102 @@ static void test_storage_search_and_recall() {
     json recalled;
     // 非本人非管理员撤回被拒绝
     CHECK(!sm.recall_message("m_1", "Bob", false, err, recalled));
-    // 本人撤回成功
-    CHECK(sm.recall_message("m_1", "Alice", false, err, recalled));
+    // 本人撤回与两个 Outbox 记录在同一事务中提交。
+    const int64_t recall_now = now_ms();
+    CHECK(sm.recall_message_with_outbox(
+        "m_1", "Alice", false, "event_recall", "unit_node",
+        {"http://127.0.0.1:9001", "http://127.0.0.1:9002"}, recall_now,
+        err, recalled));
     CHECK(recalled["msg_id"] == "m_1");
+    CHECK(sm.cluster_outbox_count() == 2);
+    pending = sm.load_cluster_outbox();
+    CHECK(pending.size() == 2);
+    if (!pending.empty()) {
+        const auto envelope = json::parse(pending[0].payload_json);
+        CHECK(envelope["type"] == "recall");
+        CHECK(envelope["data"]["msg_id"] == "m_1");
+    }
+    CHECK(sm.complete_cluster_outbox("event_recall", "http://127.0.0.1:9001"));
+    CHECK(sm.complete_cluster_outbox("event_recall", "http://127.0.0.1:9002"));
     // 已撤回消息不能再次撤回
     CHECK(!sm.recall_message("m_1", "Alice", false, err, recalled));
     // 搜索时已撤回消息不应出现
     auto r3 = sm.search_messages("Antigravity");
     CHECK(r3.empty());
+
+    // 模拟 Outbox 写入阶段故障：业务消息必须随事务一起回滚。
+    const std::size_t before_rollback = sm.message_count();
+    sqlite3* raw_db = nullptr;
+    CHECK(sqlite3_open(db_file.c_str(), &raw_db) == SQLITE_OK);
+    CHECK(sqlite3_exec(raw_db, "DROP TABLE cluster_outbox;", nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(raw_db);
+    // Outbox 写入失败时，撤回状态必须回滚。
+    CHECK(!sm.recall_message_with_outbox(
+        "m_2", "Bob", false, "event_recall_rollback", "unit_node",
+        {"http://127.0.0.1:9001"}, now_ms(), err, recalled));
+    CHECK(sm.search_messages("Hi Alice").size() == 1);
+    json rollback_message{{"type", "chat"}, {"from", "Rollback"},
+                          {"text", "must not persist"}, {"ts", now_ms()},
+                          {"msg_id", "m_rollback"}};
+    bool rollback_inserted = false;
+    CHECK(!sm.save_message_with_outbox(rollback_message, 1, atomic_records,
+                                       &rollback_inserted));
+    CHECK(!rollback_inserted);
+    CHECK(sm.message_count() == before_rollback);
+}
+
+static void test_cluster_delivery_retry() {
+    std::printf("== ClusterManager 持久指数退避重试测试 ==\n");
+    ClusterManager cluster;
+    cluster.init_node("unit_node", "127.0.0.1", 19000);
+    // TCP 端口 1 在测试环境中应快速拒绝连接，用于验证失败重试路径。
+    cluster.add_peer("127.0.0.1:1");
+    cluster.start();
+    cluster.broadcast_event("unit_test", json{{"value", 1}});
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    ClusterDeliveryStats stats;
+    do {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        stats = cluster.delivery_stats();
+    } while (stats.failed == 0 && std::chrono::steady_clock::now() < deadline);
+
+    CHECK(stats.enqueued == 1);
+    CHECK(stats.delivered == 0);
+    CHECK(stats.retries == 2);
+    CHECK(stats.failed == 1);
+    CHECK(stats.dropped == 0);
+    CHECK(stats.queued == 1);
+    cluster.stop();
+}
+
+static void test_cluster_external_sink() {
+    std::printf("== ClusterManager 外部持久化 Sink 测试 ==\n");
+    const std::string db_file = "build/test_external_sink.db";
+    std::error_code ec;
+    std::filesystem::remove(db_file, ec);
+    StorageManager storage(db_file);
+    CHECK(storage.init());
+
+    std::atomic<int> received{0};
+    ClusterManager cluster;
+    cluster.init_node("sink_node", "127.0.0.1", 19001);
+    cluster.set_outbox_storage(&storage);
+    cluster.register_delivery_sink("sink://unit", [&received](const json& envelope) {
+        if (envelope.value("type", "") == "unit_sink") received.fetch_add(1);
+        return true;
+    });
+    cluster.start();
+    cluster.broadcast_event("unit_sink", json{{"value", 42}});
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (received.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(received.load() == 1);
+    CHECK(cluster.delivery_stats().delivered == 1);
+    CHECK(storage.cluster_outbox_count() == 0);
+    cluster.stop();
 }
 
 int main() {
@@ -211,6 +379,8 @@ int main() {
     test_ws_handler_sink();
     test_rate_limiter();
     test_storage_search_and_recall();
+    test_cluster_delivery_retry();
+    test_cluster_external_sink();
 
     std::printf("\n%s\n", g_failures == 0 ? "ALL TESTS PASSED" : "TESTS FAILED");
     std::printf("failures: %d\n", g_failures);

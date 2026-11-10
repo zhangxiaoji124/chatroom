@@ -32,6 +32,12 @@ const voiceButton = document.querySelector("#voice-button");
 const voiceFeedback = document.querySelector("#voice-feedback");
 const stickerButton = document.querySelector("#sticker-button");
 const stickerPanel = document.querySelector("#sticker-panel");
+const stickerBuiltins = document.querySelector("#sticker-builtins");
+const stickerCustom = document.querySelector("#sticker-custom");
+const stickerAdd = document.querySelector("#sticker-add");
+const stickerManage = document.querySelector("#sticker-manage");
+const stickerFile = document.querySelector("#sticker-file");
+const stickerStatus = document.querySelector("#sticker-status");
 const themeToggle = document.querySelector("#theme-toggle");
 const themeColorMeta = document.querySelector('meta[name="theme-color"]');
 
@@ -126,13 +132,32 @@ let activeReplyTo = null; // { id, from, text }
 let soundEnabled = localStorage.getItem("chatroom_sound") !== "muted";
 let typingSendTimer = 0;
 let typingHideTimer = null;
-let onlineUsersList = [];
 const unreadDmCounts = new Map(); // username -> count
-let allContactsList = []; // [{ nickname, online }]
+let personalContacts = [];
+let incomingFriendRequests = [];
+let outgoingFriendRequests = [];
+const friendRequestsButton = document.querySelector("#friend-requests-button");
+const friendRequestsDialog = document.querySelector("#friend-requests-dialog");
+const friendRequestsList = document.querySelector("#friend-requests-list");
+const friendRequestsStatus = document.querySelector("#friend-requests-status");
+const requestReasonDialog = document.querySelector("#request-reason-dialog");
+const requestReasonForm = document.querySelector("#request-reason-form");
+const requestReasonInput = document.querySelector("#request-reason-input");
+const requestReasonStatus = document.querySelector("#request-reason-status");
+let pendingReasonRequest = null;
 let stickerMap = new Map(FALLBACK_STICKERS.map(({ key, emoji }) => [key, emoji]));
 const messageReactions = new Map(); // msg_id -> Map<emoji, Set<username>>
 const joinedGroupNames = new Set();
-const pendingGroupJoins = new Set();
+const loadedGroupHistory = new Set();
+const groupRequests = document.querySelector("#group-requests");
+const groupDetails = document.querySelector("#group-details");
+const groupManageButton = document.querySelector("#group-manage-button");
+const groupManageDialog = document.querySelector("#group-manage-dialog");
+const groupManageTitle = document.querySelector("#group-manage-title");
+const groupManageStatus = document.querySelector("#group-manage-status");
+const createGroupButton = document.querySelector("#create-group-button");
+let groupAccount = false;
+const roleLabel = { owner: "群主", admin: "管理员", member: "成员" };
 const messageNodesByChannel = new Map([["global", []]]);
 const pendingMessageNodes = [];
 const pendingRealtimePayloads = [];
@@ -718,56 +743,49 @@ async function uploadAndSendImage(file) {
     showVoiceFeedback("未检测到有效图片", true);
     return;
   }
-  const mimeType = getMimeTypeForImage(file);
-  if (!mimeType.startsWith("image/")) {
-    showVoiceFeedback("请选择 PNG / JPG / GIF / WebP / SVG / BMP 图片", true);
-    return;
-  }
-  if (file.size > 10 * 1024 * 1024) {
-    showVoiceFeedback("图片大小不能超过 10MB", true);
-    return;
-  }
   if (!hasJoined || socket?.readyState !== WebSocket.OPEN) {
     showVoiceFeedback("未连接到聊天室，图片发送失败", true);
     return;
   }
 
+  const connection = socket;
+  const channel = getChannelKey();
   showVoiceFeedback("正在上传图片…");
   try {
-    const res = await fetch("/api/upload/image", {
-      method: "POST",
-      headers: { "Content-Type": mimeType },
-      body: file,
-    });
-    if (!res.ok) {
-      let errText = `上传失败 (${res.status})`;
-      try {
-        const errData = await res.json();
-        if (errData.error) errText = errData.error;
-      } catch {}
-      throw new Error(errText);
+    const url = await uploadChatImage(file);
+    if (connection !== socket || channel !== getChannelKey()) {
+      throw new Error("聊天已切换，请在目标对话重新发送");
     }
-    const data = await res.json();
-    if (!data.url) throw new Error("服务器未返回图片地址");
-
-    const payload = {
-      type: "image_send",
-      url: data.url,
-      msg_id: `${Date.now()}_${nickname}`,
-    };
-    if (activeGroup) payload.group = activeGroup;
-    if (activeDm) payload.to = activeDm;
-    if (activeReplyTo) {
-      payload.reply_to = activeReplyTo;
-      clearReplyTo();
-    }
-
-    socket.send(JSON.stringify(payload));
+    sendChatImage(url);
     showVoiceFeedback("图片已发送");
-    playSendSound();
   } catch (err) {
     showVoiceFeedback(`图片发送失败: ${err.message || "网络异常"}`, true);
   }
+}
+
+async function uploadChatImage(file) {
+  const mimeType = getMimeTypeForImage(file);
+  if (file.size > 10 * 1024 * 1024) throw new Error("图片大小不能超过 10 MiB");
+  const response = await fetch("/api/upload/image", {
+    method: "POST",
+    headers: { "Content-Type": mimeType },
+    body: file,
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(data?.error || `上传失败 (${response.status})`);
+  if (!data?.url) throw new Error("服务器未返回图片地址");
+  return data.url;
+}
+
+function sendChatImage(url) {
+  if (!hasJoined || socket?.readyState !== WebSocket.OPEN) throw new Error("未连接到聊天室");
+  const payload = { type: "image_send", url, msg_id: `${Date.now()}_${nickname}` };
+  if (activeGroup) payload.group = activeGroup;
+  if (activeDm) payload.to = activeDm;
+  if (activeReplyTo) payload.reply_to = activeReplyTo;
+  socket.send(JSON.stringify(payload));
+  if (activeReplyTo) clearReplyTo();
+  playSendSound();
 }
 
 // ==========================================
@@ -901,8 +919,17 @@ function showChatView() {
 }
 
 function showLoginView(errorMessage = "") {
+  resetAssistant();
   stopStatusPolling();
   hasJoined = false;
+  activeDm = null;
+  for (const key of messageNodesByChannel.keys()) {
+    if (key.startsWith("dm:")) messageNodesByChannel.delete(key);
+  }
+  searchInput.value = "";
+  searchResultsList.replaceChildren();
+  toggleSearchDrawer(false);
+  resetGroupsAfterDisconnect();
   loginPending = false;
   chatView.hidden = true;
   loginView.hidden = false;
@@ -924,21 +951,21 @@ function createEmptyState() {
   const icon = document.createElement("div");
   icon.className = "empty-icon";
   icon.setAttribute("aria-hidden", "true");
-  icon.textContent = activeDm ? "🔒" : activeGroup ? "群" : "✦";
+  icon.textContent = activeDm ? "🔒" : "#";
 
   const title = document.createElement("p");
   title.textContent = activeDm
     ? `与 ${activeDm} 的私聊`
     : activeGroup
       ? `已进入群 ${activeGroup}`
-      : "已进入聊天室";
+      : "还没有消息";
 
   const copy = document.createElement("span");
   copy.textContent = activeDm
     ? "私聊消息仅实时传输，不会保存到历史记录"
     : activeGroup
       ? "这是一条独立的群聊频道"
-      : "说声你好，开启今天的对话吧";
+      : "发条消息，开启对话。";
 
   state.append(icon, title, copy);
   return state;
@@ -967,12 +994,11 @@ function updateChannelUI() {
     : inGroup
       ? `发消息到群 ${activeGroup}… (支持 Markdown / 粘贴图片)`
       : "输入消息… (支持 Markdown / 代码块 / 粘贴图片 / /help 指令)";
-  stickerButton.parentElement.hidden = inDm;
   voiceButton.hidden = inDm;
-  stickerButton.disabled = !composerEnabled || inGroup || inDm;
-  stickerButton.title = inGroup ? "表情包目前仅支持全局聊天" : "选择表情包";
-  voiceButton.disabled = !composerEnabled || voiceBusy || inGroup || inDm;
-  voiceButton.title = inGroup ? "语音消息目前仅支持全局聊天" : "";
+  stickerButton.disabled = !composerEnabled;
+  stickerButton.title = "选择表情包";
+  voiceButton.disabled = !composerEnabled || voiceBusy || inDm;
+  voiceButton.title = "录制语音";
   chatView.classList.toggle("dm-mode", inDm);
   closeStickerPanel();
 
@@ -988,9 +1014,11 @@ function updateChannelUI() {
 
 function switchChannel(group = null) {
   if (group && !joinedGroupNames.has(group)) return;
-  if (group && recordingSession) cancelVoiceRecording();
+  if (group !== activeGroup && recordingSession) cancelVoiceRecording();
   activeDm = null;
   activeGroup = group;
+  groupManageDialog.close();
+  groupManageButton.hidden = !group;
   clearReplyTo();
   const channelKey = group ? `group:${group}` : "global";
   if (!messageNodesByChannel.has(channelKey)) {
@@ -998,6 +1026,8 @@ function switchChannel(group = null) {
   }
   updateChannelUI();
   renderCurrentChannel();
+  groupDetails.replaceChildren();
+  if (group && !loadedGroupHistory.has(group)) requestGroup("history", group);
   if (!group && document.hasFocus()) stopMentionTitleAlert();
   messageInput.focus();
 }
@@ -1006,6 +1036,9 @@ function switchDm(target) {
   if (!target || target === nickname) return;
   if (recordingSession) cancelVoiceRecording();
   activeGroup = null;
+  groupManageDialog.close();
+  groupManageButton.hidden = true;
+  groupDetails.replaceChildren();
   activeDm = target;
   clearReplyTo();
 
@@ -1014,7 +1047,7 @@ function switchDm(target) {
     if (socket && socket.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ type: "mark_read", from: target }));
     }
-    renderOnlineUsers(allContactsList.length ? allContactsList : onlineUsersList);
+    renderOnlineUsers(personalContacts);
   }
 
   const channelKey = `dm:${target}`;
@@ -1053,52 +1086,253 @@ function setGroupFeedback(message, isError = false) {
   groupFeedback.classList.toggle("error", isError);
 }
 
-function confirmGroupJoin(group) {
-  if (!group) return;
-  pendingGroupJoins.delete(group);
-  joinedGroupNames.add(group);
-  const channelKey = `group:${group}`;
-  messageNodesByChannel.set(channelKey, messageNodesByChannel.get(channelKey) || []);
-  renderJoinedGroups();
-  setGroupFeedback(`已加入群 ${group}`);
-  groupNameInput.value = "";
-  switchChannel(group);
+function requestGroup(action, name = "", target = "", reason = "") {
+  if (hasJoined && socket?.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ type: "group_command", action, name, target, reason }));
+  }
+}
+
+function groupSection(parent, title, items, render) {
+  if (!items.length) return;
+  const heading = document.createElement("h3");
+  heading.textContent = title;
+  parent.append(heading);
+  for (const item of items) {
+    const line = document.createElement("div");
+    line.className = "group-record";
+    render(line, item);
+    parent.append(line);
+  }
+}
+
+function renderGroupDetails(payload) {
+  groupDetails.replaceChildren();
+  const control = (line, label, action, target) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", () => requestGroup(action, payload.name, target));
+    line.append(button);
+  };
+  groupSection(groupDetails, "待审批申请", payload.pending, (line, applicant) => {
+    line.append(applicant.username);
+    appendApplicationReason(line, applicant.reason);
+    control(line, "同意", "approve", applicant.username);
+    control(line, "拒绝", "reject", applicant.username);
+  });
+  groupSection(groupDetails, `${payload.name} · 群成员`, payload.members, (line, member) => {
+    line.append(`${member.username} · ${roleLabel[member.role]}`);
+    if (payload.role === "owner" && member.role !== "owner") {
+      const admin = member.role === "admin";
+      control(line, admin ? "取消管理员" : "设为管理员", admin ? "demote" : "promote", member.username);
+    }
+  });
+}
+
+function handleGroupResult(payload) {
+  const { action, name } = payload;
+  if (payload.error) {
+    setGroupFeedback(payload.error, true);
+    if (groupManageDialog.open) groupManageStatus.textContent = payload.error;
+    if (action === "history" && activeGroup === name) appendSystemMessage(payload.error, true);
+    return;
+  }
+  if (action === "list") {
+    joinedGroupNames.clear();
+    for (const group of payload.groups) {
+      joinedGroupNames.add(group.name);
+    }
+    renderJoinedGroups();
+    groupRequests.replaceChildren();
+    groupSection(groupRequests, "我的申请", payload.requests, (line, item) => {
+      line.textContent = `${item.name} · ${item.status === "pending" ? "待审批" : "未通过"}`;
+    });
+  } else if (action === "details") {
+    if (activeGroup === name && groupManageDialog.open) renderGroupDetails(payload);
+  } else if (action === "history") {
+    loadedGroupHistory.add(name);
+    const ids = new Set((messageNodesByChannel.get(`group:${name}`) || []).map(node => node.dataset.messageId));
+    for (const message of payload.messages) {
+      if (ids.has(message.msg_id)) continue;
+      ids.add(message.msg_id);
+      const entry = { ...message, ts: Number(message.ts), group: name, history: true };
+      if (message.type === "voice") appendVoiceMessage(entry);
+      else if (message.type === "image") appendImageMessage(entry);
+      else if (message.type === "group_chat") appendChatMessage(entry);
+    }
+    if (activeGroup === name) renderCurrentChannel();
+  } else if ((action === "create" || action === "apply") && payload.role) {
+    joinedGroupNames.add(name);
+    renderJoinedGroups();
+    groupNameInput.value = "";
+    setGroupFeedback(action === "create" ? `已创建群 ${name}` : `你已加入 ${name}`);
+    switchChannel(name);
+  } else if (action === "apply") {
+    setGroupFeedback(payload.awaiting_owner ? "申请已保存，历史群正在等待恢复群主。" : "申请已提交，等待群主或管理员审批。");
+    requestGroup("list");
+  } else {
+    groupManageStatus.textContent = ({ approve: "已同意入群", reject: "已拒绝申请", promote: "已设为管理员", demote: "已取消管理员" })[action] || "已更新";
+    if (activeGroup === name && groupManageDialog.open) requestGroup("details", name);
+  }
 }
 
 function resetGroupsAfterDisconnect() {
-  const hadGroups = joinedGroupNames.size > 0 || pendingGroupJoins.size > 0;
+  groupAccount = false;
+  personalContacts = [];
+  incomingFriendRequests = [];
+  outgoingFriendRequests = [];
+  renderFriendRequests();
+  friendRequestsDialog.close();
+  requestReasonDialog.close();
+  unreadDmCounts.clear();
+  renderOnlineUsers(personalContacts);
+  clearContactSearch();
   joinedGroupNames.clear();
-  pendingGroupJoins.clear();
+  loadedGroupHistory.clear();
+  groupRequests.replaceChildren();
+  groupDetails.replaceChildren();
   for (const key of [...messageNodesByChannel.keys()]) {
     if (key.startsWith("group:")) messageNodesByChannel.delete(key);
   }
   activeGroup = null;
+  groupManageDialog.close();
+  groupManageButton.hidden = true;
   renderJoinedGroups();
-  setGroupFeedback(hadGroups ? "群组状态已清空，重连后请重新加入" : "");
+  setGroupFeedback("");
   updateChannelUI();
   renderCurrentChannel();
-  if (hadGroups) appendSystemMessage("连接已断开，群组成员状态已清空；重连后请重新加入群组");
 }
 
 function closeStickerPanel() {
   stickerPanel.hidden = true;
   stickerButton.setAttribute("aria-expanded", "false");
+  stickerManage.setAttribute("aria-pressed", "false");
 }
 
 function renderStickerPanel(stickers) {
-  stickerPanel.replaceChildren();
+  stickerBuiltins.replaceChildren();
   for (const { key, emoji } of stickers) {
     const button = document.createElement("button");
     button.type = "button";
-    button.setAttribute("role", "menuitem");
     button.dataset.sticker = key;
     button.title = `发送 ${emoji}`;
     button.setAttribute("aria-label", `发送表情 ${emoji}`);
     button.textContent = emoji;
     button.addEventListener("click", () => sendSticker(key));
-    stickerPanel.append(button);
+    stickerBuiltins.append(button);
   }
 }
+
+const CUSTOM_STICKER_LIMIT = 32;
+const customStickerUrl = /^\/data\/images\/\d+_\d+\.(png|jpg|jpeg|gif|webp)$/;
+
+function customStickerStorageKey() {
+  return `chatroom_custom_stickers:${nickname}`;
+}
+
+function readCustomStickers(key = customStickerStorageKey()) {
+  try {
+    const items = JSON.parse(localStorage.getItem(key) || "[]");
+    return Array.isArray(items) ? items.filter(item => typeof item?.name === "string" &&
+      typeof item.url === "string" && customStickerUrl.test(item.url)).slice(0, CUSTOM_STICKER_LIMIT) : [];
+  } catch {
+    return [];
+  }
+}
+
+function renderCustomStickers() {
+  const entries = readCustomStickers();
+  const editing = stickerManage.getAttribute("aria-pressed") === "true";
+  stickerBuiltins.hidden = Boolean(activeGroup || activeDm);
+  stickerManage.hidden = !entries.length;
+  stickerManage.textContent = editing ? "完成" : "管理";
+  stickerCustom.replaceChildren();
+  for (const entry of entries) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "sticker-thumbnail";
+    button.title = `${editing ? "移除" : "发送"} ${entry.name}`;
+    button.setAttribute("aria-label", button.title);
+    const image = document.createElement("img");
+    image.src = entry.url;
+    image.alt = "";
+    button.append(image);
+    if (editing) {
+      const remove = document.createElement("span");
+      remove.textContent = "×";
+      remove.className = "sticker-remove-mark";
+      button.append(remove);
+    }
+    button.addEventListener("click", () => {
+      try {
+        if (editing) {
+          const remaining = readCustomStickers().filter(item => item.url !== entry.url);
+          localStorage.setItem(customStickerStorageKey(), JSON.stringify(remaining));
+          if (!remaining.length) stickerManage.setAttribute("aria-pressed", "false");
+          renderCustomStickers();
+          (remaining.length ? stickerManage : stickerAdd).focus();
+          stickerStatus.textContent = "已移除收藏";
+        } else {
+          sendChatImage(entry.url);
+          closeStickerPanel();
+          messageInput.focus();
+        }
+      } catch (error) {
+        stickerStatus.textContent = error.message;
+      }
+    });
+    stickerCustom.append(button);
+  }
+  stickerStatus.textContent = entries.length
+    ? `本机收藏 ${entries.length}/${CUSTOM_STICKER_LIMIT}`
+    : "添加 PNG、JPG、WebP 或 GIF，单张最多 10 MiB。";
+}
+
+stickerAdd.addEventListener("click", () => stickerFile.click());
+stickerManage.addEventListener("click", () => {
+  stickerManage.setAttribute("aria-pressed", String(stickerManage.getAttribute("aria-pressed") !== "true"));
+  renderCustomStickers();
+});
+stickerFile.addEventListener("change", async () => {
+  const file = stickerFile.files[0];
+  stickerFile.value = "";
+  if (!file || stickerAdd.disabled) return;
+  const key = customStickerStorageKey();
+  stickerAdd.disabled = true;
+  try {
+    if (readCustomStickers(key).length >= CUSTOM_STICKER_LIMIT) throw new Error("收藏已满，请先移除一张表情");
+    if (!["image/png", "image/jpeg", "image/gif", "image/webp"].includes(getMimeTypeForImage(file))) {
+      throw new Error("请选择 PNG、JPG、WebP 或 GIF");
+    }
+    if (file.size > 10 * 1024 * 1024) throw new Error("图片大小不能超过 10 MiB");
+    const previewUrl = URL.createObjectURL(file);
+    try {
+      const preview = new Image();
+      preview.src = previewUrl;
+      await preview.decode();
+    } catch {
+      throw new Error("无法读取该图片");
+    } finally {
+      URL.revokeObjectURL(previewUrl);
+    }
+    stickerStatus.textContent = "正在上传表情…";
+    const url = await uploadChatImage(file);
+    if (!customStickerUrl.test(url)) throw new Error("服务器返回了无效的图片地址");
+    const entries = readCustomStickers(key);
+    if (entries.length >= CUSTOM_STICKER_LIMIT) throw new Error("收藏已满，请先移除一张表情");
+    entries.push({ name: file.name.slice(0, 80), url });
+    localStorage.setItem(key, JSON.stringify(entries));
+    if (key === customStickerStorageKey()) {
+      stickerManage.setAttribute("aria-pressed", "false");
+      renderCustomStickers();
+      stickerStatus.textContent = "已收藏，点击缩略图发送";
+    }
+  } catch (error) {
+    if (key === customStickerStorageKey()) stickerStatus.textContent = error.message;
+  } finally {
+    stickerAdd.disabled = false;
+  }
+});
 
 async function loadStickers() {
   let stickers = FALLBACK_STICKERS;
@@ -1154,8 +1388,8 @@ function setComposerEnabled(enabled) {
   messageInput.disabled = !enabled;
   groupNameInput.disabled = !enabled;
   joinGroupButton.disabled = !enabled;
-  voiceButton.disabled = !enabled || voiceBusy || Boolean(activeGroup);
-  stickerButton.disabled = !enabled || Boolean(activeGroup);
+  createGroupButton.disabled = !enabled;
+  voiceButton.disabled = !enabled || voiceBusy || Boolean(activeDm);
   if (imageButton) imageButton.disabled = !enabled;
 
   if (!enabled) cancelVoiceRecording();
@@ -1273,7 +1507,30 @@ function updateClusterNodeBadge(nodeId, port) {
 }
 
 function processPayload(payload) {
+  if (payload.type === "assistant_result") {
+    receiveAssistantResult(payload);
+    return;
+  }
+  if (payload.type === "contact_changed") {
+    requestContacts("list");
+    return;
+  }
+  if (payload.type === "contact_result") {
+    handleContactResult(payload);
+    return;
+  }
+  if (payload.type === "group_result") {
+    handleGroupResult(payload);
+    return;
+  }
+  if (payload.type === "group_changed") {
+    if (groupAccount) requestGroup("list");
+    if (activeGroup && groupManageDialog.open) requestGroup("details", activeGroup);
+    return;
+  }
   if (payload.type === "login_success") {
+    groupAccount = payload.group_account === true;
+    assistantServerAvailable = payload.assistant_tools === true;
     if (payload.token) {
       sessionToken = payload.token;
       localStorage.setItem("chatroom_token", sessionToken);
@@ -1291,6 +1548,7 @@ function processPayload(payload) {
     setLoginLoading(false);
     historyLoading = !historyLoaded;
     showChatView();
+    if (groupAccount) requestGroup("list");
     hideConnectionBanner();
     startStatusPolling();
     if (historyLoading) void loadHistory();
@@ -1298,6 +1556,8 @@ function processPayload(payload) {
   }
 
   if (payload.type === "register_success") {
+    groupAccount = payload.group_account === true;
+    assistantServerAvailable = payload.assistant_tools === true;
     setLoginLoading(false);
     if (payload.token) {
       sessionToken = payload.token;
@@ -1311,6 +1571,7 @@ function processPayload(payload) {
     hasJoined = true;
     retryCount = 0;
     showChatView();
+    if (groupAccount) requestGroup("list");
     hideConnectionBanner();
     startStatusPolling();
     appendSystemMessage(`🎉 欢迎新注册用户 ${nickname}！`);
@@ -1361,7 +1622,7 @@ function processPayload(payload) {
         }
       }
     }
-    renderOnlineUsers(allContactsList.length ? allContactsList : onlineUsersList);
+    renderOnlineUsers(personalContacts);
     if (payload.total > 0) {
       playReceiveSound();
       appendSystemMessage(`📬 您有 ${payload.total} 条未读离线留言`);
@@ -1372,7 +1633,7 @@ function processPayload(payload) {
   if (payload.type === "mark_read_ack") {
     if (payload.from) {
       unreadDmCounts.delete(payload.from);
-      renderOnlineUsers(allContactsList.length ? allContactsList : onlineUsersList);
+      renderOnlineUsers(personalContacts);
     }
     return;
   }
@@ -1401,7 +1662,6 @@ function processPayload(payload) {
   if (payload.type === "system") {
     const message = typeof payload.msg === "string" ? payload.msg : "系统通知";
     const isOwnLogin = loginPending && message === `${nickname} 上线了`;
-    const ownGroupPrefix = "你已加入群 ";
 
     if (isOwnLogin) {
       loginPending = false;
@@ -1413,13 +1673,6 @@ function processPayload(payload) {
       hideConnectionBanner();
       startStatusPolling();
       if (historyLoading) void loadHistory();
-    }
-
-    if (message.startsWith(ownGroupPrefix)) {
-      const group = message.slice(ownGroupPrefix.length).trim();
-      if (group && (pendingGroupJoins.has(group) || !joinedGroupNames.has(group))) {
-        confirmGroupJoin(group);
-      }
     }
 
     appendSystemMessage(message);
@@ -1544,7 +1797,7 @@ function processPayload(payload) {
       if (activeDm !== peer) {
         const prev = unreadDmCounts.get(peer) || 0;
         unreadDmCounts.set(peer, prev + 1);
-        renderOnlineUsers(allContactsList.length ? allContactsList : onlineUsersList);
+        renderOnlineUsers(personalContacts);
         appendSystemMessage(`🔒 来自 ${peer} 的私聊消息，点击查看`, false, () => switchDm(peer));
       } else {
         if (socket && socket.readyState === WebSocket.OPEN) {
@@ -1588,6 +1841,7 @@ function processPayload(payload) {
       url: payload.url,
       ts: Number(payload.ts),
       group: payload.group || null,
+      msg_id: payload.msg_id,
     });
     if (payload.from !== nickname) playReceiveSound();
     return;
@@ -1601,10 +1855,6 @@ function processPayload(payload) {
       socket?.close();
       showLoginView(message);
     } else {
-      if (pendingGroupJoins.size) {
-        pendingGroupJoins.clear();
-        setGroupFeedback(message, true);
-      }
       appendSystemMessage(message, true);
     }
   }
@@ -1613,6 +1863,7 @@ function processPayload(payload) {
 function handleClose(event) {
   if (!isCurrentSocket(event)) return;
   socket = null;
+  interruptAssistant();
 
   if (intentionalClose) {
     intentionalClose = false;
@@ -1833,8 +2084,8 @@ function appendImageMessage({ from, url, ts, msg_id = null, reply_to = null, gro
   enqueueMessageNode(row, channelKey);
 }
 
-function appendVoiceMessage({ from, url, ts, group = null }) {
-  const effectiveId = `${ts}_${from}`;
+function appendVoiceMessage({ from, url, ts, group = null, msg_id = null, history = false }) {
+  const effectiveId = msg_id || `${ts}_${from}`;
   const row = document.createElement("article");
   const mine = from === nickname;
   row.className = `message-row voice-message${mine ? " mine" : ""}${group ? " group-message" : ""}`;
@@ -1892,7 +2143,14 @@ function appendVoiceMessage({ from, url, ts, group = null }) {
   badgesContainer.id = `reactions-${effectiveId}`;
 
   row.append(meta, bubble, badgesContainer);
-  enqueueMessageNode(row, group ? `group:${group}` : "global");
+  const channelKey = group ? `group:${group}` : "global";
+  if (history) {
+    const nodes = messageNodesByChannel.get(channelKey) || [];
+    nodes.unshift(row);
+    messageNodesByChannel.set(channelKey, nodes);
+  } else {
+    enqueueMessageNode(row, channelKey);
+  }
 }
 
 function formatDuration(seconds) {
@@ -2062,51 +2320,35 @@ function renderOnlineUsers(users) {
     }
 
     if (!isSelf) button.addEventListener("click", () => switchDm(userNick));
-    userListContainer.append(button);
+    const row = document.createElement("div");
+    row.className = "friend-row";
+    row.append(button);
+    if (!isSelf) {
+      const remove = document.createElement("button");
+      remove.className = "friend-remove";
+      remove.type = "button";
+      remove.title = `删除好友 ${userNick}`;
+      remove.setAttribute("aria-label", remove.title);
+      remove.textContent = "×";
+      remove.addEventListener("click", () => {
+        if (window.confirm(`从你的好友列表删除 ${userNick}？`)) requestContacts("remove", userNick);
+      });
+      row.append(remove);
+    }
+    userListContainer.append(row);
   }
 
   if (!sortedUsers.length) {
     const empty = document.createElement("span");
     empty.className = "user-list-empty";
-    empty.textContent = "暂无联系人";
+    empty.textContent = groupAccount ? "暂无好友，可在搜索中添加" : "登录账号后使用好友列表";
     userListContainer.append(empty);
   }
 }
 
-async function fetchOnlineUsers() {
-  if (!hasJoined) return;
-  try {
-    const response = await fetch("/api/users", {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      cache: "no-store",
-    });
-    if (response.ok) {
-      const users = await response.json();
-      if (Array.isArray(users) && users.length > 0) {
-        allContactsList = users.map((u) => ({
-          nickname: u.username,
-          online: Boolean(u.online),
-        }));
-        renderOnlineUsers(allContactsList);
-        return;
-      }
-    }
-  } catch {}
-
-  try {
-    const response = await fetch("/api/online", {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      cache: "no-store",
-    });
-    if (!response.ok) throw new Error("online request failed");
-    const result = await response.json();
-    const online = Array.isArray(result) ? result : result?.oneline;
-    if (!Array.isArray(online)) throw new Error("invalid online response");
-    onlineUsersList = online.filter((user) => user && typeof user.nickname === "string" && user.nickname);
-    renderOnlineUsers(onlineUsersList);
-  } catch {}
+function requestContacts(action, value = "", id = 0, reason = "") {
+  if (!groupAccount || !hasJoined || socket?.readyState !== WebSocket.OPEN) return;
+  socket.send(JSON.stringify({ type: "contact_command", action, value, id, reason }));
 }
 
 async function fetchStatus() {
@@ -2131,10 +2373,11 @@ async function fetchStatus() {
 function startStatusPolling() {
   stopStatusPolling();
   void fetchStatus();
-  void fetchOnlineUsers();
+  renderOnlineUsers(personalContacts);
+  requestContacts("list");
   statusTimer = setInterval(() => {
     void fetchStatus();
-    void fetchOnlineUsers();
+    requestContacts("list");
   }, STATUS_INTERVAL_MS);
 }
 
@@ -2177,7 +2420,7 @@ function showVoiceFeedback(message, isError = false) {
 
 function setVoiceBusy(busy, label = "🎤 语音") {
   voiceBusy = busy;
-  voiceButton.disabled = !composerEnabled || busy || Boolean(activeGroup);
+  voiceButton.disabled = !composerEnabled || busy || Boolean(activeDm);
   voiceButton.textContent = label;
 }
 
@@ -2210,7 +2453,7 @@ function explainMicrophoneError(error) {
 }
 
 async function startVoiceRecording() {
-  if (voiceBusy || !composerEnabled || recordingSession || activeGroup) return;
+  if (voiceBusy || !composerEnabled || recordingSession || activeDm) return;
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
     showVoiceFeedback("当前浏览器不支持录音功能", true);
     return;
@@ -2224,6 +2467,9 @@ async function startVoiceRecording() {
 
   setVoiceBusy(true, "正在开启麦克风…");
   const requestId = ++voiceRequestId;
+  const channel = getChannelKey();
+  const group = activeGroup;
+  const connection = socket;
 
   let stream;
   try {
@@ -2236,7 +2482,7 @@ async function startVoiceRecording() {
     return;
   }
 
-  if (requestId !== voiceRequestId || !composerEnabled || activeGroup) {
+  if (requestId !== voiceRequestId || !composerEnabled || channel !== getChannelKey() || connection !== socket) {
     stream.getTracks().forEach((track) => track.stop());
     setVoiceButtonIdle();
     return;
@@ -2255,6 +2501,9 @@ async function startVoiceRecording() {
   const session = {
     recorder,
     stream,
+    channel,
+    group,
+    connection,
     chunks: [],
     mimeType: recorder.mimeType || mimeType,
     startedAt: performance.now(),
@@ -2362,7 +2611,13 @@ async function finishVoiceRecording(session) {
       return;
     }
 
-    socket.send(JSON.stringify({ type: "voice_send", url: result.url }));
+    if (session.channel !== getChannelKey() || session.connection !== socket) {
+      showVoiceFeedback("对话已切换，语音未发送，请重新录制", true);
+      return;
+    }
+    const payload = { type: "voice_send", url: result.url };
+    if (session.group) payload.group = session.group;
+    socket.send(JSON.stringify(payload));
     showVoiceFeedback("语音已发送");
     playSendSound();
   } catch {
@@ -2532,7 +2787,23 @@ groupToggleButton.addEventListener("click", () => {
   const willOpen = groupPanel.hidden;
   groupPanel.hidden = !willOpen;
   groupToggleButton.setAttribute("aria-expanded", String(willOpen));
-  if (willOpen && composerEnabled) groupNameInput.focus();
+  if (willOpen && composerEnabled) {
+    if (groupAccount) {
+      requestGroup("list");
+    } else {
+      setGroupFeedback("请使用注册账号和密码登录后使用群组。");
+    }
+    groupNameInput.focus();
+  }
+});
+
+groupManageButton.addEventListener("click", () => {
+  if (!activeGroup) return;
+  groupManageTitle.textContent = `${activeGroup} · 群管理`;
+  groupManageStatus.textContent = "";
+  groupDetails.replaceChildren();
+  groupManageDialog.showModal();
+  requestGroup("details", activeGroup);
 });
 
 globalChannelButton.addEventListener("click", () => switchChannel());
@@ -2556,9 +2827,17 @@ groupForm.addEventListener("submit", (event) => {
     return;
   }
 
-  pendingGroupJoins.add(group);
-  socket.send(JSON.stringify({ type: "join_group", name: group }));
-  setGroupFeedback(`正在加入群 ${group}…`);
+  if (!groupAccount) {
+    setGroupFeedback("请使用注册账号和密码登录后使用群组", true);
+    return;
+  }
+  const action = event.submitter?.value === "create" ? "create" : "apply";
+  if (action === "apply") {
+    openRequestReason("group", group);
+  } else {
+    requestGroup("create", group);
+    setGroupFeedback("正在创建群…");
+  }
 });
 
 groupNameInput.addEventListener("input", () => {
@@ -2570,7 +2849,10 @@ stickerButton.addEventListener("click", () => {
   const willOpen = stickerPanel.hidden;
   stickerPanel.hidden = !willOpen;
   stickerButton.setAttribute("aria-expanded", String(willOpen));
-  if (willOpen) stickerPanel.querySelector("button")?.focus();
+  if (willOpen) {
+    renderCustomStickers();
+    stickerPanel.querySelector("div:not([hidden]) > button:not([hidden]):not(:disabled)")?.focus();
+  }
 });
 
 document.addEventListener("click", (event) => {
@@ -2704,11 +2986,186 @@ const searchInput = document.getElementById("search-input");
 const searchActionBtn = document.getElementById("search-action-btn");
 const searchResultsList = document.getElementById("search-results-list");
 
+const contactSuggestions = document.getElementById("contact-suggestions");
+const contactFeedback = document.getElementById("contact-feedback");
+let contactSearchTimer;
+let contactSearchId = 0;
+
+function clearContactSearch() {
+  clearTimeout(contactSearchTimer);
+  contactSearchId += 1;
+  contactSuggestions.replaceChildren();
+  contactFeedback.textContent = "";
+}
+
+function scheduleContactSearch() {
+  clearContactSearch();
+  const value = searchInput.value.trim();
+  if (!value || value === "@" || value === "#") return;
+  if (!groupAccount) {
+    contactFeedback.textContent = "登录注册账号后可查找好友和群组。";
+    return;
+  }
+  const id = contactSearchId;
+  contactSearchTimer = setTimeout(() => requestContacts("suggest", value, id), 280);
+}
+
+function renderContactSuggestions(payload) {
+  contactSuggestions.replaceChildren();
+  const action = (row, text, callback) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = text;
+    button.addEventListener("click", callback);
+    row.append(button);
+  };
+  groupSection(contactSuggestions, "用户", payload.users, (row, user) => {
+    row.append(`${user.username} · ${user.online ? "在线" : "离线"}`);
+    action(row, "私聊", () => {
+      switchDm(user.username);
+      toggleSearchDrawer(false);
+    });
+    if (user.relation === "friend") {
+      action(row, "移除好友", () => requestContacts("remove", user.username));
+    } else if (user.relation === "outgoing") {
+      row.append(" · 待对方同意");
+    } else if (user.relation === "incoming") {
+      action(row, "查看申请", showFriendRequests);
+    } else {
+      action(row, "申请好友", () => openRequestReason("friend", user.username));
+    }
+  });
+  groupSection(contactSuggestions, "群组", payload.groups, (row, group) => {
+    const label = group.role ? "已加入" : (group.status === "pending" ? "待审批" :
+      group.legacy === "yes" ? "待恢复群主" : group.status === "rejected" ? "未通过" : "可申请");
+    row.append(`${group.name} · ${label}`);
+    if (group.role) {
+      action(row, "进入群", () => {
+        joinedGroupNames.add(group.name);
+        renderJoinedGroups();
+        switchChannel(group.name);
+        toggleSearchDrawer(false);
+      });
+    } else if (group.status !== "pending") {
+      action(row, "申请加入", () => {
+        toggleSearchDrawer(false);
+        if (groupPanel.hidden) groupToggleButton.click();
+        groupNameInput.value = group.name;
+        openRequestReason("group", group.name);
+      });
+    }
+  });
+  if (!payload.users.length && !payload.groups.length) {
+    contactFeedback.textContent = "没有匹配此前缀的用户或群组。";
+  }
+}
+
+function handleContactResult(payload) {
+  if (payload.action === "suggest") {
+    if (payload.id !== contactSearchId || searchDrawer.hidden) return;
+    if (payload.error) contactFeedback.textContent = payload.error;
+    else renderContactSuggestions(payload);
+    return;
+  }
+  if (payload.error) {
+    if (!searchDrawer.hidden && payload.action !== "list") contactFeedback.textContent = payload.error;
+    if (friendRequestsDialog.open) friendRequestsStatus.textContent = payload.error;
+    return;
+  }
+  personalContacts = payload.contacts;
+  incomingFriendRequests = payload.incoming;
+  outgoingFriendRequests = payload.outgoing;
+  renderFriendRequests();
+  renderOnlineUsers(personalContacts);
+  if (friendRequestsDialog.open && payload.action !== "list") {
+    friendRequestsStatus.textContent = ({ approve: "已同意", reject: "已拒绝" })[payload.action] || "";
+  }
+  if (payload.action !== "list" && !searchDrawer.hidden) {
+    scheduleContactSearch();
+    contactFeedback.textContent = ({ add: "已发送好友申请", remove: "已移除好友",
+      approve: "已同意好友申请", reject: "已拒绝好友申请" })[payload.action] || "";
+  }
+}
+
+function appendApplicationReason(row, reason) {
+  const text = document.createElement("p");
+  text.className = "application-reason";
+  text.textContent = reason || "未附申请理由";
+  row.append(text);
+}
+
+function renderFriendRequests() {
+  friendRequestsButton.textContent = incomingFriendRequests.length
+    ? `好友申请 ${incomingFriendRequests.length}` : "好友申请";
+  friendRequestsList.replaceChildren();
+  if (!incomingFriendRequests.length && !outgoingFriendRequests.length) {
+    friendRequestsList.textContent = "暂无待处理申请";
+    return;
+  }
+  groupSection(friendRequestsList, "收到的申请", incomingFriendRequests, (row, request) => {
+    row.append(request.username);
+    for (const [label, action] of [["同意", "approve"], ["拒绝", "reject"]]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+      button.addEventListener("click", () => requestContacts(action, request.username));
+      row.append(button);
+    }
+    appendApplicationReason(row, request.reason);
+  });
+  groupSection(friendRequestsList, "发出的申请", outgoingFriendRequests, (row, request) => {
+    row.textContent = `${request.username} · 待对方同意`;
+  });
+}
+
+function showFriendRequests() {
+  friendRequestsStatus.textContent = groupAccount ? "" : "请使用注册账号登录后查看。";
+  renderFriendRequests();
+  friendRequestsDialog.showModal();
+  requestContacts("list");
+}
+
+function openRequestReason(kind, target) {
+  pendingReasonRequest = { kind, target };
+  document.getElementById("request-reason-title").textContent = kind === "group"
+    ? `申请加入 ${target}` : `申请添加 ${target}`;
+  requestReasonForm.reset();
+  requestReasonStatus.textContent = "";
+  requestReasonDialog.showModal();
+  requestReasonInput.focus();
+}
+
+friendRequestsButton.addEventListener("click", showFriendRequests);
+document.getElementById("request-reason-cancel").addEventListener("click", () => requestReasonDialog.close());
+requestReasonForm.addEventListener("submit", event => {
+  event.preventDefault();
+  const reason = requestReasonInput.value.trim();
+  if (!reason) {
+    requestReasonStatus.textContent = "请填写申请理由";
+    return;
+  }
+  if (!pendingReasonRequest || !groupAccount || socket?.readyState !== WebSocket.OPEN) {
+    requestReasonStatus.textContent = "尚未连接，请登录后重试";
+    return;
+  }
+  const { kind, target } = pendingReasonRequest;
+  if (kind === "group") {
+    requestGroup("apply", target, "", reason);
+    setGroupFeedback("正在提交申请…");
+  } else {
+    requestContacts("add", target, 0, reason);
+    contactFeedback.textContent = "正在提交好友申请…";
+  }
+  requestReasonDialog.close();
+});
+
 function toggleSearchDrawer(open) {
   if (!searchDrawer) return;
   const shouldOpen = open !== undefined ? open : searchDrawer.hidden;
   searchDrawer.hidden = !shouldOpen;
+  if (!shouldOpen) clearContactSearch();
   if (shouldOpen) {
+    scheduleContactSearch();
     searchInput?.focus();
     searchInput?.select();
   }
@@ -2796,6 +3253,7 @@ if (searchActionBtn) {
   searchActionBtn.addEventListener("click", performSearch);
 }
 if (searchInput) {
+  searchInput.addEventListener("input", scheduleContactSearch);
   searchInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();

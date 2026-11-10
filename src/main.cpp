@@ -4,6 +4,18 @@
 #include <vector>
 #include <string>
 #include <sstream>
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <thread>
+
+namespace {
+std::atomic<bool> shutdown_requested{false};
+
+void handle_shutdown_signal(int) {
+    shutdown_requested.store(true);
+}
+} // namespace
 
 int main(int argc, char* argv[]) {
     int port = 8080;
@@ -62,7 +74,22 @@ int main(int argc, char* argv[]) {
     std::cout << "========================================\n";
 
     chat::ChatServer server(port, node_id, peers);
-    server.run();
+    std::signal(SIGINT, handle_shutdown_signal);
+    std::signal(SIGTERM, handle_shutdown_signal);
+
+    std::atomic<bool> server_finished{false};
+    std::thread server_thread([&] {
+        server.run();
+        server_finished.store(true);
+    });
+
+    while (!shutdown_requested.load() && !server_finished.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (shutdown_requested.load()) {
+        std::cout << "Shutdown requested; draining server...\n";
+        server.stop();
+    }
+    if (server_thread.joinable()) server_thread.join();
     return 0;
 }
-

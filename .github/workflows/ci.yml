@@ -1,0 +1,77 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: chatroom
+          POSTGRES_USER: chatroom
+          POSTGRES_PASSWORD: chatroom_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U chatroom -d chatroom"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install distributed backend dependencies
+        run: sudo apt-get update && sudo apt-get install -y libpq-dev libhiredis-dev postgresql-client redis-tools
+      - name: Build server and run unit tests
+        run: |
+          make -j2 server DISTRIBUTED_BACKENDS=1
+          make test DISTRIBUTED_BACKENDS=1
+          python3 tests/admin_auth_test.py
+          python3 tests/cluster_retry_test.py
+          python3 tests/recall_outbox_test.py
+      - name: Run PostgreSQL and Redis integration test
+        env:
+          CHATROOM_POSTGRES_DSN: host=127.0.0.1 port=5432 dbname=chatroom user=chatroom password=chatroom_ci_password
+          CHATROOM_REDIS_HOST: 127.0.0.1
+          CHATROOM_REDIS_PORT: "6379"
+        run: |
+          python3 tests/distributed_backends_test.py
+      - name: Build container
+        run: docker build -t chatroom-ci .
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc make
+      - name: Build and test with MinGW
+        shell: msys2 {0}
+        run: |
+          mingw32-make -j2 server
+          mingw32-make test
+          python tests/admin_auth_test.py
+          python tests/cluster_retry_test.py
+          python tests/recall_outbox_test.py

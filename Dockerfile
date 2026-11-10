@@ -8,25 +8,18 @@ FROM debian:bookworm-slim AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
     g++ \
     make \
+    pkg-config \
     ca-certificates \
     libsqlite3-dev \
+    libpq-dev \
+    libhiredis-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 COPY . .
 
 # 编译生成 Linux 原生高性能服务端程序
-RUN g++ -std=c++20 -O2 \
-    -Iinclude -Ithird_party \
-    src/main.cpp \
-    src/server.cpp \
-    src/ai_client.cpp \
-    src/user_manager.cpp \
-    src/ws_handler.cpp \
-    src/storage.cpp \
-    third_party/sqlite3.c \
-    -lpthread -ldl \
-    -o chatroom_server
+RUN make -j2 server DISTRIBUTED_BACKENDS=1
 
 # 阶段 2：轻量运行环境
 FROM debian:bookworm-slim
@@ -34,12 +27,14 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
+    libpq5 \
+    libhiredis0.14 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 # 从构建阶段复制二进制与前端静态资源
-COPY --from=builder /src/chatroom_server /app/chatroom_server
+COPY --from=builder /src/build/chatroom_server_v2 /app/chatroom_server
 COPY web /app/web
 
 # 创建数据挂载目录

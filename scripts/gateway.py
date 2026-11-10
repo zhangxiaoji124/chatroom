@@ -19,7 +19,7 @@ import threading
 import argparse
 import urllib.request
 import json
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 class BackendNode:
     def __init__(self, host: str, port: int):
@@ -43,11 +43,10 @@ class GatewayState:
         with self.lock:
             healthy = [n for n in self.nodes if n.alive]
             if not healthy:
-                # 降级：如果全部标记不健康，仍尝试轮询第一个以避免彻底黑洞
-                return self.nodes[self.rr_index % len(self.nodes)]
-            node = healthy[self.rr_index % len(healthy)]
-            self.rr_index = (self.rr_index + 1) % len(healthy)
-            return node
+                # 降级：如果全部标记不健康，仍尝试最少连接节点以防黑洞
+                return min(self.nodes, key=lambda n: n.active_conns)
+            # 最小活跃连接优先负载均衡 (Least-Connections Load Balancing)
+            return min(healthy, key=lambda n: (n.active_conns, n.latency_ms))
 
     def health_check_loop(self):
         while self.running:
@@ -66,7 +65,13 @@ class GatewayState:
                     alive = False
                 latency = int((time.time() - t0) * 1000) if alive else 9999
                 with self.lock:
-                    node.alive = alive
+                    if alive:
+                        node.failed_count = 0
+                        node.alive = True
+                    else:
+                        node.failed_count = getattr(node, 'failed_count', 0) + 1
+                        if node.failed_count >= 2:
+                            node.alive = False # 熔断开启 (Circuit Breaker OPEN)
                     node.online_users = online
                     node.latency_ms = latency
                     node.last_check = time.time()
@@ -127,7 +132,8 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
                     "base_url": n.base_url,
                     "alive": n.alive,
                     "online_users": n.online_users,
-                    "latency_ms": n.latency_ms
+                    "latency_ms": n.latency_ms,
+                    "active_conns": getattr(n, "active_conns", 0)
                 } for n in self.gateway_state.nodes]
             resp = json.dumps({"status": "ok", "gateway_port": self.server.server_port, "nodes": node_list})
             self.wfile.write(resp.encode('utf-8'))
@@ -147,11 +153,13 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
 
         req = urllib.request.Request(url, data=body, method=self.command)
         for k, v in self.headers.items():
-            if k.lower() not in ('host', 'content-length', 'connection'):
+            if k.lower() not in ('host', 'content-length', 'connection', 'x-forwarded-for'):
                 req.add_header(k, v)
         req.add_header('Host', f"{target.host}:{target.port}")
         req.add_header('X-Forwarded-For', self.client_address[0])
 
+        with self.gateway_state.lock:
+            target.active_conns += 1
         try:
             with urllib.request.urlopen(req, timeout=10.0) as upstream:
                 self.send_response(upstream.status)
@@ -162,18 +170,29 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(upstream.read())
         except urllib.error.HTTPError as e:
-            self.send_response(e.code)
-            for k, v in e.headers.items():
-                if k.lower() not in ('transfer-encoding', 'connection'):
-                    self.send_header(k, v)
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(e.read())
+            try:
+                self.send_response(e.code)
+                for k, v in e.headers.items():
+                    if k.lower() not in ('transfer-encoding', 'connection'):
+                        self.send_header(k, v)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(e.read())
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                pass
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+            pass
         except Exception as e:
-            self.send_response(502)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"error": "Bad Gateway", "detail": str(e)}).encode('utf-8'))
+            try:
+                self.send_response(502)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "Bad Gateway", "detail": str(e)}).encode('utf-8'))
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                pass
+        finally:
+            with self.gateway_state.lock:
+                target.active_conns = max(0, target.active_conns - 1)
 
     def _proxy_websocket(self):
         target = self.gateway_state.get_healthy_node()
@@ -191,7 +210,7 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
         for k, v in self.headers.items():
             if k.lower() == 'host':
                 headers_lines.append(f"Host: {target.host}:{target.port}")
-            else:
+            elif k.lower() != 'x-forwarded-for':
                 headers_lines.append(f"{k}: {v}")
         headers_lines.append(f"X-Forwarded-For: {self.client_address[0]}")
         headers_lines.append("\r\n")
@@ -205,9 +224,15 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
+        with self.gateway_state.lock:
+            target.active_conns += 1
         # 接管 client socket，进入双向原始管道转发
         client_sock = self.connection
-        pipe_sockets(client_sock, upstream_sock)
+        try:
+            pipe_sockets(client_sock, upstream_sock)
+        finally:
+            with self.gateway_state.lock:
+                target.active_conns = max(0, target.active_conns - 1)
 
 def run_gateway(port=8000, backends=None):
     if not backends:
@@ -227,7 +252,7 @@ def run_gateway(port=8000, backends=None):
     print(f"  网关状态 : http://127.0.0.1:{port}/api/gateway/status")
     print("=" * 50)
 
-    server = HTTPServer(("0.0.0.0", port), GatewayHTTPHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", port), GatewayHTTPHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

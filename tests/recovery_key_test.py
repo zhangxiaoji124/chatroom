@@ -13,13 +13,13 @@ SERVER_HTTP = "http://127.0.0.1:8080"
 SERVER_WS = "ws://127.0.0.1:8080/ws"
 
 def test_recovery_key_flow():
-    print(">>> 1. 验证已有账号获取接口包含 recovery_key...")
+    print(">>> 1. 验证用户列表不会泄露 recovery_key...")
     req = urllib.request.Request(f"{SERVER_HTTP}/api/users")
     with urllib.request.urlopen(req, timeout=3) as resp:
         users = json.loads(resp.read().decode("utf-8"))
         assert len(users) > 0, "用户列表不能为空"
-        assert "recovery_key" in users[0], "用户必须包含 recovery_key 字段"
-        print(f"    [OK] 成功获取用户列表，首个用户密保码: {users[0].get('recovery_key')}")
+        assert "recovery_key" not in users[0], "用户列表不得暴露 recovery_key"
+        print("    [OK] 用户列表未暴露密保恢复码")
 
     test_user = f"RecUser_{int(time.time()*1000)}"
     orig_pass = "orig_password_123"

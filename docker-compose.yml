@@ -1,4 +1,35 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-chatroom}
+      POSTGRES_USER: ${POSTGRES_USER:-chatroom}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-chatroom_dev_password}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   chatroom:
     build:
       context: .
@@ -13,8 +44,22 @@ services:
     environment:
       - PORT=8080
       - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - CHATROOM_ADMIN_TOKEN=${CHATROOM_ADMIN_TOKEN:-}
+      - CHATROOM_CLUSTER_TOKEN=${CHATROOM_CLUSTER_TOKEN:-}
+      - CHATROOM_POSTGRES_DSN=host=postgres port=5432 dbname=${POSTGRES_DB:-chatroom} user=${POSTGRES_USER:-chatroom} password=${POSTGRES_PASSWORD:-chatroom_dev_password}
+      - CHATROOM_REDIS_HOST=redis
+      - CHATROOM_REDIS_PORT=6379
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/api/health"]
       interval: 20s
       timeout: 5s
       retries: 3
+
+volumes:
+  postgres-data:
+  redis-data:

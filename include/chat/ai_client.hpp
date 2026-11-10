@@ -3,7 +3,9 @@
 #include "chat/types.hpp"
 
 #include <filesystem>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace chat {
 
@@ -20,5 +22,8 @@ std::string load_deepseek_api_key(const std::filesystem::path& path);
 // must use the OpenAI-compatible {role, content} schema.
 AiCompletionResult request_deepseek_completion(const std::string& api_key,
                                                const json& messages);
+
+// Callers build URLs from fixed HTTPS sources and encode user-supplied values.
+std::optional<std::string> fetch_assistant_source(std::string_view url);
 
 } // namespace chat

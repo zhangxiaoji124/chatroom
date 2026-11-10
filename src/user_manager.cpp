@@ -1,4 +1,5 @@
 #include "chat/user_manager.hpp"
+#include "chat/external_services.hpp"
 #include "chat/storage.hpp"
 
 #include <algorithm>
@@ -8,9 +9,19 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <string_view>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <bcrypt.h>
+#else
+#include <cerrno>
+#include <sys/random.h>
+#endif
 
 namespace chat {
 
@@ -110,15 +121,141 @@ std::string sha256_hex(const std::string& input) {
     return oss.str();
 }
 
+std::vector<uint8_t> secure_random_bytes(size_t length) {
+    std::vector<uint8_t> bytes(length);
+#ifdef _WIN32
+    if (length <= static_cast<size_t>(std::numeric_limits<ULONG>::max()) &&
+        BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(length),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) {
+        return bytes;
+    }
+#else
+    size_t offset = 0;
+    while (offset < length) {
+        const ssize_t count = ::getrandom(bytes.data() + offset, length - offset, 0);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        offset += static_cast<size_t>(count);
+    }
+    if (offset == length) return bytes;
+#endif
+    // 极少数不支持系统随机 API 的环境使用 random_device 作为兼容兜底。
+    std::random_device fallback;
+    for (auto& byte : bytes) byte = static_cast<uint8_t>(fallback());
+    return bytes;
+}
+
 std::string random_hex(size_t length) {
-    static thread_local std::mt19937_64 rng(std::random_device{}());
     static const char hex_digits[] = "0123456789abcdef";
+    const auto bytes = secure_random_bytes(length);
     std::string s;
     s.reserve(length);
     for (size_t i = 0; i < length; ++i) {
-        s.push_back(hex_digits[rng() % 16]);
+        s.push_back(hex_digits[bytes[i] & 0x0f]);
     }
     return s;
+}
+
+std::vector<uint8_t> hex_to_bytes(std::string_view hex) {
+    auto nibble = [](char c) -> uint8_t {
+        if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+        if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+        if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
+        return 0;
+    };
+    std::vector<uint8_t> bytes;
+    if (hex.size() % 2 != 0) return bytes;
+    bytes.reserve(hex.size() / 2);
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        bytes.push_back(static_cast<uint8_t>((nibble(hex[i]) << 4) | nibble(hex[i + 1])));
+    }
+    return bytes;
+}
+
+std::string bytes_to_hex(const std::vector<uint8_t>& bytes) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (const uint8_t byte : bytes) {
+        out.push_back(kHex[byte >> 4]);
+        out.push_back(kHex[byte & 0x0f]);
+    }
+    return out;
+}
+
+std::vector<uint8_t> sha256_bytes(const std::vector<uint8_t>& input) {
+    return hex_to_bytes(sha256_hex(std::string(input.begin(), input.end())));
+}
+
+std::vector<uint8_t> hmac_sha256(const std::vector<uint8_t>& key,
+                                 const std::vector<uint8_t>& message) {
+    constexpr size_t kBlockSize = 64;
+    std::vector<uint8_t> normalized_key = key;
+    if (normalized_key.size() > kBlockSize) normalized_key = sha256_bytes(normalized_key);
+    normalized_key.resize(kBlockSize, 0);
+
+    std::vector<uint8_t> inner(kBlockSize);
+    std::vector<uint8_t> outer(kBlockSize);
+    for (size_t i = 0; i < kBlockSize; ++i) {
+        inner[i] = static_cast<uint8_t>(normalized_key[i] ^ 0x36);
+        outer[i] = static_cast<uint8_t>(normalized_key[i] ^ 0x5c);
+    }
+    inner.insert(inner.end(), message.begin(), message.end());
+    const auto inner_hash = sha256_bytes(inner);
+    outer.insert(outer.end(), inner_hash.begin(), inner_hash.end());
+    return sha256_bytes(outer);
+}
+
+std::string pbkdf2_sha256(const std::string& password, const std::string& salt,
+                          uint32_t iterations) {
+    const std::vector<uint8_t> key(password.begin(), password.end());
+    std::vector<uint8_t> block(salt.begin(), salt.end());
+    block.insert(block.end(), {0, 0, 0, 1}); // PBKDF2 block index 1, big-endian
+    std::vector<uint8_t> u = hmac_sha256(key, block);
+    std::vector<uint8_t> result = u;
+    for (uint32_t i = 1; i < iterations; ++i) {
+        u = hmac_sha256(key, u);
+        for (size_t j = 0; j < result.size(); ++j) result[j] ^= u[j];
+    }
+    return bytes_to_hex(result);
+}
+
+bool constant_time_equal(std::string_view lhs, std::string_view rhs) {
+    if (lhs.size() != rhs.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        diff |= static_cast<unsigned char>(lhs[i] ^ rhs[i]);
+    }
+    return diff == 0;
+}
+
+constexpr uint32_t kPasswordIterations = 120000;
+constexpr std::string_view kPasswordPrefix = "pbkdf2_sha256$";
+constexpr std::string_view kRecoveryPrefix = "sha256$";
+
+std::string hash_password(const std::string& password, const std::string& salt) {
+    return std::string(kPasswordPrefix) + std::to_string(kPasswordIterations) + "$" +
+           pbkdf2_sha256(password, salt, kPasswordIterations);
+}
+
+bool verify_password(const std::string& password, const std::string& salt,
+                     const std::string& stored_hash, bool& legacy_hash) {
+    legacy_hash = stored_hash.rfind(kPasswordPrefix, 0) != 0;
+    if (legacy_hash) {
+        return constant_time_equal(sha256_hex(password + salt), stored_hash);
+    }
+    const size_t iterations_end = stored_hash.find('$', kPasswordPrefix.size());
+    if (iterations_end == std::string::npos) return false;
+    uint32_t iterations = 0;
+    try {
+        iterations = static_cast<uint32_t>(std::stoul(
+            stored_hash.substr(kPasswordPrefix.size(), iterations_end - kPasswordPrefix.size())));
+    } catch (...) {
+        return false;
+    }
+    if (iterations == 0 || iterations > 1000000) return false;
+    const std::string expected = pbkdf2_sha256(password, salt, iterations);
+    return constant_time_equal(expected, stored_hash.substr(iterations_end + 1));
 }
 
 std::string normalize_recovery_key(std::string_view key) {
@@ -133,26 +270,34 @@ std::string normalize_recovery_key(std::string_view key) {
 }
 
 bool keys_match(std::string_view stored, std::string_view provided) {
-    auto norm_s = normalize_recovery_key(stored);
     auto norm_p = normalize_recovery_key(provided);
-    if (norm_s.empty() || norm_p.empty()) return false;
+    if (norm_p.empty()) return false;
+    if (stored.rfind(kRecoveryPrefix, 0) == 0) {
+        return constant_time_equal(stored.substr(kRecoveryPrefix.size()), sha256_hex(norm_p));
+    }
+    auto norm_s = normalize_recovery_key(stored);
+    if (norm_s.empty()) return false;
     if (norm_s == norm_p) return true;
     if (norm_s.rfind("REC", 0) == 0 && norm_s.substr(3) == norm_p) return true;
     if (norm_p.rfind("REC", 0) == 0 && norm_p.substr(3) == norm_s) return true;
     return false;
 }
 
+std::string hash_recovery_key(std::string_view key) {
+    return std::string(kRecoveryPrefix) + sha256_hex(normalize_recovery_key(key));
+}
+
 } // namespace
 
 std::string UserManager::generate_recovery_key() {
     static const char charset[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-    static thread_local std::mt19937_64 rng(std::random_device{}());
     const size_t max_idx = sizeof(charset) - 2;
+    const auto random = secure_random_bytes(8);
 
     std::string key = "REC-";
-    for (int i = 0; i < 4; ++i) key += charset[rng() % max_idx];
+    for (int i = 0; i < 4; ++i) key += charset[random[i] % max_idx];
     key += '-';
-    for (int i = 0; i < 4; ++i) key += charset[rng() % max_idx];
+    for (int i = 4; i < 8; ++i) key += charset[random[i] % max_idx];
     return key;
 }
 
@@ -170,7 +315,7 @@ void UserManager::set_storage(StorageManager* storage) {
     auto db_users = storage_->get_all_users();
     for (auto& u : db_users) {
         if (u.recovery_key.empty()) {
-            u.recovery_key = generate_recovery_key();
+            u.recovery_key = hash_recovery_key(generate_recovery_key());
             storage_->save_user(u);
         }
         if (!accounts_.contains(u.username)) {
@@ -185,8 +330,53 @@ void UserManager::set_storage(StorageManager* storage) {
     }
 }
 
+void UserManager::set_external_services(ExternalServices* external_services) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    external_services_ = external_services;
+    if (!external_services_ || !external_services_->postgres_configured()) return;
+    // 首次启用 PostgreSQL 时仅插入本地已有账号，不覆盖其他节点的较新数据。
+    for (const auto& [_, account] : accounts_) {
+        const auto result = external_services_->create_account(account);
+        if (result == ExternalAccountWriteResult::unavailable) {
+            std::cerr << "[PostgreSQL] local account migration deferred: service unavailable\n";
+            break;
+        }
+        if (result == ExternalAccountWriteResult::conflict) {
+            const auto shared = external_services_->load_account(account.username);
+            if (shared.status == ExternalAccountLookupStatus::found &&
+                shared.account.password_hash != account.password_hash) {
+                std::cerr << "[PostgreSQL] kept shared credential for existing account: "
+                          << account.username << '\n';
+            }
+        }
+    }
+}
+
+bool UserManager::refresh_account_locked(const std::string& username,
+                                         std::string& err_msg) {
+    if (!external_services_ || !external_services_->postgres_configured()) {
+        return accounts_.contains(username);
+    }
+    auto lookup = external_services_->load_account(username);
+    if (lookup.status == ExternalAccountLookupStatus::found) {
+        accounts_[username] = std::move(lookup.account);
+        return true;
+    }
+    if (lookup.status == ExternalAccountLookupStatus::unavailable) {
+        err_msg = "PostgreSQL 账号服务暂时不可用";
+        return false;
+    }
+
+    err_msg = "用户账号不存在，请先注册";
+    return false;
+}
+
 std::vector<UserAccount> UserManager::all_accounts() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (external_services_ && external_services_->postgres_configured()) {
+        auto snapshot = external_services_->load_accounts();
+        if (snapshot.available) return std::move(snapshot.accounts);
+    }
     std::vector<UserAccount> result;
     result.reserve(accounts_.size());
     for (const auto& [_, acc] : accounts_) {
@@ -215,7 +405,7 @@ void UserManager::load_accounts_locked() {
                 UserAccount acc = UserAccount::from_json(item);
                 if (!acc.username.empty()) {
                     if (acc.recovery_key.empty()) {
-                        acc.recovery_key = generate_recovery_key();
+                        acc.recovery_key = hash_recovery_key(generate_recovery_key());
                     }
                     accounts_[acc.username] = acc;
                 }
@@ -257,17 +447,19 @@ bool UserManager::register_account(const std::string& username,
         err_msg = "用户名长度必须在 1 到 32 个字符之间";
         return false;
     }
-    if (password.size() < 3) {
-        err_msg = "密码长度至少需要 3 个字符";
+    if (password.size() < 8) {
+        err_msg = "密码长度至少需要 8 个字符";
         return false;
     }
-    if (accounts_.contains(username)) {
+    const bool postgres_accounts = external_services_ &&
+                                   external_services_->postgres_configured();
+    if (!postgres_accounts && accounts_.contains(username)) {
         err_msg = "用户名已被注册，请直接登录";
         return false;
     }
 
     std::string salt = random_hex(16);
-    std::string hash = sha256_hex(password + salt);
+    std::string hash = hash_password(password, salt);
     std::string recovery_key = generate_recovery_key();
     int64_t now = now_ms();
 
@@ -277,8 +469,19 @@ bool UserManager::register_account(const std::string& username,
         .salt = salt,
         .created_at = now,
         .last_login = now,
-        .recovery_key = recovery_key
+        .recovery_key = hash_recovery_key(recovery_key)
     };
+    if (postgres_accounts) {
+        const auto result = external_services_->create_account(acc);
+        if (result == ExternalAccountWriteResult::conflict) {
+            err_msg = "用户名已被注册，请直接登录";
+            return false;
+        }
+        if (result != ExternalAccountWriteResult::success) {
+            err_msg = "PostgreSQL 账号服务暂时不可用，注册未完成";
+            return false;
+        }
+    }
     accounts_[username] = acc;
     if (storage_) {
         storage_->save_user(acc);
@@ -294,23 +497,36 @@ bool UserManager::authenticate_account(const std::string& username,
                                        const std::string& password,
                                        std::string& err_msg) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!refresh_account_locked(username, err_msg)) return false;
     auto it = accounts_.find(username);
     if (it == accounts_.end()) {
         err_msg = "用户账号不存在，请先注册";
         return false;
     }
 
-    std::string hash = sha256_hex(password + it->second.salt);
-    if (hash != it->second.password_hash) {
+    bool legacy_hash = false;
+    if (!verify_password(password, it->second.salt, it->second.password_hash, legacy_hash)) {
         err_msg = "密码错误，请重试";
         return false;
     }
 
-    const int64_t now = now_ms();
-    it->second.last_login = now;
-    if (storage_) {
-        storage_->update_last_login(username, now);
+    UserAccount updated = it->second;
+    // 旧账号在首次成功登录时无感升级到带迭代次数的 PBKDF2 格式。
+    if (legacy_hash) {
+        const std::string new_salt = random_hex(32);
+        updated.salt = new_salt;
+        updated.password_hash = hash_password(password, new_salt);
     }
+
+    const int64_t now = now_ms();
+    updated.last_login = now;
+    if (external_services_ && external_services_->postgres_configured() &&
+        !external_services_->update_account(updated)) {
+        err_msg = "PostgreSQL 账号服务暂时不可用，登录未完成";
+        return false;
+    }
+    it->second = updated;
+    if (storage_) storage_->save_user(updated);
     save_accounts_locked();
     return true;
 }
@@ -318,23 +534,33 @@ bool UserManager::authenticate_account(const std::string& username,
 bool UserManager::reset_password(const std::string& username,
                                  const std::string& new_password,
                                  std::string& err_msg) {
-    if (new_password.size() < 3) {
-        err_msg = "密码长度至少需要 3 个字符";
+    if (new_password.size() < 8) {
+        err_msg = "密码长度至少需要 8 个字符";
         return false;
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!refresh_account_locked(username, err_msg)) return false;
     auto it = accounts_.find(username);
     if (it == accounts_.end()) {
         err_msg = "用户账号不存在";
         return false;
     }
+    if (!revoke_user_tokens_locked(username)) {
+        err_msg = "Redis 会话服务暂时不可用，密码未修改";
+        return false;
+    }
 
-    std::string salt = random_hex(16);
-    std::string hash = sha256_hex(new_password + salt);
-    it->second.salt = salt;
-    it->second.password_hash = hash;
+    UserAccount updated = it->second;
+    updated.salt = random_hex(16);
+    updated.password_hash = hash_password(new_password, updated.salt);
+    if (external_services_ && external_services_->postgres_configured() &&
+        !external_services_->update_account(updated)) {
+        err_msg = "PostgreSQL 账号服务暂时不可用，密码未修改";
+        return false;
+    }
+    it->second = updated;
     if (storage_) {
-        storage_->save_user(it->second);
+        storage_->save_user(updated);
     }
     save_accounts_locked();
     return true;
@@ -344,8 +570,8 @@ bool UserManager::verify_and_reset_password(const std::string& username,
                                             const std::string& recovery_key,
                                             const std::string& new_password,
                                             std::string& err_msg) {
-    if (new_password.size() < 3) {
-        err_msg = "新密码长度至少需要 3 个字符";
+    if (new_password.size() < 8) {
+        err_msg = "新密码长度至少需要 8 个字符";
         return false;
     }
     if (recovery_key.empty()) {
@@ -353,6 +579,7 @@ bool UserManager::verify_and_reset_password(const std::string& username,
         return false;
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!refresh_account_locked(username, err_msg)) return false;
     auto it = accounts_.find(username);
     if (it == accounts_.end()) {
         err_msg = "用户账号不存在";
@@ -362,25 +589,29 @@ bool UserManager::verify_and_reset_password(const std::string& username,
         err_msg = "密保恢复码不匹配，请核对后重试";
         return false;
     }
+    if (!revoke_user_tokens_locked(username)) {
+        err_msg = "Redis 会话服务暂时不可用，密码未修改";
+        return false;
+    }
 
-    std::string salt = random_hex(16);
-    std::string hash = sha256_hex(new_password + salt);
-    it->second.salt = salt;
-    it->second.password_hash = hash;
+    UserAccount updated = it->second;
+    updated.salt = random_hex(16);
+    // 旧明文恢复码验证成功后也立即升级为不可逆哈希。
+    if (updated.recovery_key.rfind(kRecoveryPrefix, 0) != 0) {
+        updated.recovery_key = hash_recovery_key(recovery_key);
+    }
+    updated.password_hash = hash_password(new_password, updated.salt);
+    if (external_services_ && external_services_->postgres_configured() &&
+        !external_services_->update_account(updated)) {
+        err_msg = "PostgreSQL 账号服务暂时不可用，密码未修改";
+        return false;
+    }
+    it->second = updated;
     if (storage_) {
-        storage_->save_user(it->second);
+        storage_->save_user(updated);
     }
     save_accounts_locked();
 
-    // 注销所有有效 Token，强制使用新密码重新登录
-    for (auto t_it = tokens_.begin(); t_it != tokens_.end(); ) {
-        if (t_it->second == username) {
-            token_expiry_.erase(t_it->first);
-            t_it = tokens_.erase(t_it);
-        } else {
-            ++t_it;
-        }
-    }
     return true;
 }
 
@@ -388,6 +619,8 @@ std::string UserManager::get_recovery_key(const std::string& username) const {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = accounts_.find(username);
     if (it != accounts_.end()) {
+        // 新账号只保存不可逆哈希；恢复码只能在注册成功时展示一次。
+        if (it->second.recovery_key.rfind(kRecoveryPrefix, 0) == 0) return "";
         return it->second.recovery_key;
     }
     return "";
@@ -395,42 +628,65 @@ std::string UserManager::get_recovery_key(const std::string& username) const {
 
 bool UserManager::delete_account(const std::string& username, std::string& err_msg) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!refresh_account_locked(username, err_msg)) return false;
     auto it = accounts_.find(username);
     if (it == accounts_.end()) {
         err_msg = "用户账号不存在";
         return false;
     }
+    if (!revoke_user_tokens_locked(username)) {
+        err_msg = "Redis 会话服务暂时不可用，账号未删除";
+        return false;
+    }
+    if (storage_ && !storage_->delete_user(username)) {
+        err_msg = "本地账号存储删除失败，账号未删除";
+        return false;
+    }
+    if (external_services_ && external_services_->postgres_configured() &&
+        !external_services_->delete_account(username)) {
+        if (storage_) storage_->save_user(it->second);
+        err_msg = "PostgreSQL 账号服务暂时不可用，账号未删除";
+        return false;
+    }
     accounts_.erase(it);
     save_accounts_locked();
 
-    // Revoke tokens
-    for (auto t_it = tokens_.begin(); t_it != tokens_.end(); ) {
-        if (t_it->second == username) {
-            token_expiry_.erase(t_it->first);
-            t_it = tokens_.erase(t_it);
-        } else {
-            ++t_it;
-        }
-    }
     return true;
 }
 
 bool UserManager::has_account(const std::string& username) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (external_services_ && external_services_->postgres_configured()) {
+        const auto lookup = external_services_->load_account(username);
+        if (lookup.status == ExternalAccountLookupStatus::found) return true;
+        if (lookup.status == ExternalAccountLookupStatus::not_found) return false;
+        // PostgreSQL 故障时保守拒绝匿名占用，避免冒用已有账号昵称。
+        return true;
+    }
     return accounts_.contains(username);
 }
 
 size_t UserManager::account_count() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (external_services_ && external_services_->postgres_configured()) {
+        const auto count = external_services_->account_count();
+        if (count.available) return count.count;
+    }
     return accounts_.size();
 }
 
-std::string UserManager::issue_token(const std::string& username) {
+std::string UserManager::issue_token(const std::string& username, bool account_authenticated) {
     std::lock_guard<std::mutex> lock(mutex_);
     std::string token = random_hex(32);
+    if (account_authenticated) token.insert(0, "account_");
+    constexpr int kTokenTtlSeconds = 7 * 24 * 60 * 60;
+    if (external_services_ && external_services_->redis_configured() &&
+        !external_services_->store_session(token, username, kTokenTtlSeconds)) {
+        return {};
+    }
     tokens_[token] = username;
     // 默认 7 天有效期
-    token_expiry_[token] = now_ms() + (7LL * 24LL * 3600LL * 1000LL);
+    token_expiry_[token] = now_ms() + (static_cast<int64_t>(kTokenTtlSeconds) * 1000LL);
     return token;
 }
 
@@ -438,6 +694,10 @@ std::string UserManager::verify_token(const std::string& token) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (token.empty()) {
         return {};
+    }
+    // Redis 配置后作为会话权威源，确保其他节点的注销/改密即时生效。
+    if (external_services_ && external_services_->redis_configured()) {
+        return external_services_->verify_session(token);
     }
     auto it = tokens_.find(token);
     if (it == tokens_.end()) {
@@ -455,8 +715,26 @@ std::string UserManager::verify_token(const std::string& token) {
 
 void UserManager::revoke_token(const std::string& token) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (external_services_ && external_services_->redis_configured()) {
+        (void)external_services_->revoke_session(token);
+    }
     tokens_.erase(token);
     token_expiry_.erase(token);
+}
+
+bool UserManager::revoke_user_tokens_locked(const std::string& username) {
+    if (external_services_ && external_services_->redis_configured()) {
+        if (!external_services_->revoke_user_sessions(username)) return false;
+    }
+    for (auto t_it = tokens_.begin(); t_it != tokens_.end(); ) {
+        if (t_it->second == username) {
+            token_expiry_.erase(t_it->first);
+            t_it = tokens_.erase(t_it);
+        } else {
+            ++t_it;
+        }
+    }
+    return true;
 }
 
 bool UserManager::user_online(const std::string& nickname, const std::string& address) {
@@ -514,6 +792,86 @@ void UserManager::log_offline(const std::string& nickname, int64_t duration_ms) 
     } else {
         std::cout << "[离线] " << nickname << "，在线时长 " << (duration_ms / 1000) << "s\n";
     }
+}
+
+bool UserManager::upsert_replicated_account(const UserAccount& account) {
+    if (account.username.empty()) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    accounts_[account.username] = account;
+    if (storage_) {
+        storage_->save_user(account);
+    }
+    save_accounts_locked();
+    std::cout << "[Cluster] 同步对等节点账号成功: " << account.username << '\n';
+    return true;
+}
+
+bool UserManager::remove_replicated_account(const std::string& username) {
+    if (username.empty()) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    accounts_.erase(username);
+    if (storage_) {
+        storage_->delete_user(username);
+    }
+    save_accounts_locked();
+    std::cout << "[Cluster] 同步对等节点删除账号成功: " << username << '\n';
+    return true;
+}
+
+std::optional<UserAccount> UserManager::get_account(const std::string& username) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = accounts_.find(username);
+    if (it != accounts_.end()) {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
+void UserManager::update_remote_presence(const std::string& node_id, const std::string& username, bool online) {
+    if (node_id.empty() || username.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (online) {
+        remote_presence_[node_id].insert(username);
+    } else {
+        remote_presence_[node_id].erase(username);
+    }
+}
+
+std::vector<OnlineUser> UserManager::cluster_online_users() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<OnlineUser> result;
+    std::unordered_set<std::string> seen;
+
+    // 1. 本地直连用户
+    for (const auto& [_, u] : users_) {
+        result.push_back(u);
+        seen.insert(u.nickname);
+    }
+
+    // 2. 远端对等节点在线用户
+    for (const auto& [node_id, user_set] : remote_presence_) {
+        for (const auto& uname : user_set) {
+            if (!seen.contains(uname)) {
+                OnlineUser ru;
+                ru.nickname = uname;
+                ru.address = "remote@" + node_id;
+                ru.connect_ts = now_ms();
+                result.push_back(ru);
+                seen.insert(uname);
+            }
+        }
+    }
+    return result;
+}
+
+size_t UserManager::cluster_online_count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::unordered_set<std::string> seen;
+    for (const auto& [uname, _] : users_) seen.insert(uname);
+    for (const auto& [_, user_set] : remote_presence_) {
+        for (const auto& uname : user_set) seen.insert(uname);
+    }
+    return seen.size();
 }
 
 } // namespace chat

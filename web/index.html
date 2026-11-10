@@ -9,18 +9,32 @@
     <link rel="manifest" href="manifest.json" />
     <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
     <link rel="apple-touch-icon" href="icons/icon-192.png" />
-    <link rel="stylesheet" href="style.css?v=2.2" />
+    <link rel="stylesheet" href="style.css?v=2.9" />
+    <link rel="stylesheet" href="assistant.css?v=2.9" />
   </head>
   <body>
     <main class="app-shell">
       <section id="login-view" class="login-view" aria-labelledby="login-title">
+        <div class="login-intro" aria-hidden="true">
+          <div class="login-wordmark"><span class="login-mark">C</span> Chatroom</div>
+          <div class="login-intro-copy">
+            <p class="login-kicker">实时协作空间</p>
+            <p class="login-tagline">每次交流，<br />都从一句你好开始。</p>
+            <div class="login-preview">
+              <div class="preview-meta"><span></span> # 全局频道</div>
+              <div class="preview-message">大家好，今天聊点什么？</div>
+              <div class="preview-message preview-reply">把想法带来，一起聊聊。</div>
+            </div>
+          </div>
+          <div class="login-features">公开频道 <span>·</span> 群组聊天 <span>·</span> 私信</div>
+        </div>
         <div class="login-card">
           <div class="brand-mark" aria-hidden="true">
             <span></span><span></span><span></span>
           </div>
           <p class="eyebrow">CHATROOM DESKTOP</p>
-          <h1 id="login-title">和大家聊点什么</h1>
-          <p class="login-copy">取一个昵称，即刻加入实时对话。</p>
+          <h1 id="login-title">进入聊天室</h1>
+          <p class="login-copy">登录账号、创建账号，或以游客身份加入。</p>
 
           <div class="auth-tabs" role="tablist">
             <button type="button" class="auth-tab active" id="tab-login" role="tab" aria-selected="true">账号登录</button>
@@ -67,18 +81,68 @@
             </button>
           </form>
 
-          <p class="privacy-note"><span aria-hidden="true">●</span> 采用加盐哈希与Token持久会话 · 支持桌面离线恢复</p>
+          <p class="privacy-note"><span aria-hidden="true">●</span> 账号支持凭恢复码重置密码</p>
         </div>
       </section>
 
       <section id="chat-view" class="chat-view" aria-label="聊天室" hidden>
+        <aside id="user-list" class="user-list" aria-label="频道与在线用户">
+          <div class="workspace-brand">
+            <span class="workspace-logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-5 3z"/><path d="M8 9h8m-8 4h5"/></svg></span>
+            <div><strong>Chatroom</strong><small>实时协作空间</small></div>
+          </div>
+          <div class="workspace-navigation">
+            <div class="user-list-header">
+              <span>频道</span>
+            </div>
+            <button id="user-item-global" class="user-item active" type="button">
+              <span class="channel-icon" aria-hidden="true">#</span>
+              <span class="user-item-name">全局频道</span>
+            </button>
+            <div class="user-list-header user-list-section">
+              <span>我的好友</span>
+              <button id="friend-requests-button" class="friend-requests-button" type="button">好友申请</button>
+            </div>
+            <div id="user-list-container" class="user-list-container">
+              <!-- 当前账号的好友 -->
+            </div>
+          </div>
+          <div class="workspace-footer">
+            <details class="workspace-account">
+              <summary aria-label="账号与设置">
+                <span class="workspace-account-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="7.5" r="3.25"/><path d="M5 20v-1.5a5.5 5.5 0 0 1 5.5-5.5h3a5.5 5.5 0 0 1 5.5 5.5V20"/></svg></span>
+                <span class="workspace-account-label">
+                  <span id="current-user" class="current-user" title="当前昵称"></span>
+                  <small>账号与设置</small>
+                </span>
+                <span class="workspace-account-chevron" aria-hidden="true">⌃</span>
+              </summary>
+              <div class="workspace-settings">
+                <button id="pwa-install-button" class="header-btn pwa-install-btn" type="button" hidden title="安装为独立桌面应用">
+                  <span aria-hidden="true">📥</span> 桌面端
+                </button>
+                <button id="notification-toggle" class="sound-toggle notification-toggle" type="button" aria-label="切换系统桌面通知" title="系统通知：点击开启">
+                  <span aria-hidden="true">🔔</span><span>桌面通知</span>
+                </button>
+                <button id="sound-toggle" class="sound-toggle" type="button" aria-label="切换提示音" title="提示音：已开启">
+                  <span aria-hidden="true">🔊</span><span>提示音</span>
+                </button>
+                <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换到暗黑主题" title="切换到暗黑主题">
+                  <span aria-hidden="true">🌙</span><span>切换主题</span>
+                </button>
+                <a class="admin-link" href="admin.html" title="打开消息管理后台">管理后台</a>
+                <button id="logout-button" class="header-btn logout-btn" type="button" title="退出当前登录">退出</button>
+              </div>
+            </details>
+          </div>
+        </aside>
+
         <header class="chat-header">
           <div class="chat-identity">
-            <div class="room-avatar" aria-hidden="true">C</div>
+            <div class="room-avatar" aria-hidden="true">#</div>
             <div class="room-heading">
               <div class="title-line">
-                <h1>Chatroom</h1>
-                <span class="live-badge">实时</span>
+                <h1 id="current-channel">全局聊天</h1>
                 <span id="cluster-node-badge" class="node-badge" title="当前连接的分布式集群节点" hidden></span>
               </div>
               <div class="room-meta">
@@ -88,54 +152,19 @@
             </div>
           </div>
           <div class="header-actions">
-            <button
-              id="pwa-install-button"
-              class="header-btn pwa-install-btn"
-              type="button"
-              hidden
-              title="安装为独立桌面应用"
-            >
-              <span aria-hidden="true">📥</span> 桌面端
+            <button id="global-channel-button" class="header-btn global-channel-button" type="button" title="返回全局频道" aria-label="返回全局频道" hidden>
+              <span aria-hidden="true">←</span><span class="header-action-label">全局</span>
             </button>
-            <button
-              id="notification-toggle"
-              class="sound-toggle notification-toggle"
-              type="button"
-              aria-label="切换系统桌面通知"
-              title="系统通知：点击开启"
-            >
-              <span aria-hidden="true">🔔</span>
+            <button id="group-toggle-button" class="header-btn group-toggle-button" type="button" aria-label="群组" title="群组" aria-expanded="false" aria-controls="group-panel">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3.5 19v-1a4.5 4.5 0 0 1 4.5-4.5h2a4.5 4.5 0 0 1 4.5 4.5v1m2-14a3 3 0 0 1 0 6m0 2.5a4 4 0 0 1 4 4V19"/></svg><span class="header-action-label">群组</span>
+              <span id="group-count" class="group-count" aria-label="已加入群组数量">0</span>
             </button>
-            <button
-              id="sound-toggle"
-              class="sound-toggle"
-              type="button"
-              aria-label="切换提示音"
-              title="提示音：已开启"
-            >
-              <span aria-hidden="true">🔊</span>
+            <button id="search-toggle" class="header-btn search-toggle-btn" type="button" aria-label="检索历史消息" title="检索历史消息 (Ctrl+F)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.8" cy="10.8" r="5.8"/><path d="m15 15 4 4"/></svg><span class="header-action-label">搜索</span>
             </button>
-            <button
-              id="theme-toggle"
-              class="theme-toggle"
-              type="button"
-              aria-label="切换到暗黑主题"
-              title="切换到暗黑主题"
-            >
-              <span aria-hidden="true">🌙</span>
+            <button id="assistant-open" class="header-btn" type="button" aria-haspopup="dialog">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8a9.2 9.2 0 0 0 9.2 9.2 9.2 9.2 0 0 0-9.2 9.2A9.2 9.2 0 0 0 2.8 12 9.2 9.2 0 0 0 12 2.8Z"/></svg><span>AI 工作台</span>
             </button>
-            <button
-              id="search-toggle"
-              class="header-btn search-toggle-btn"
-              type="button"
-              aria-label="检索历史消息"
-              title="检索历史消息 (Ctrl+F)"
-            >
-              <span aria-hidden="true">🔍</span> 搜索
-            </button>
-            <a class="admin-link" href="admin.html" title="打开消息管理后台">管理后台</a>
-            <div id="current-user" class="current-user" title="当前昵称"></div>
-            <button id="logout-button" class="header-btn logout-btn" type="button" title="退出当前登录">退出</button>
           </div>
         </header>
 
@@ -145,73 +174,41 @@
           <button id="retry-button" type="button" hidden>立即重试</button>
         </div>
 
-        <section class="channel-area" aria-label="聊天频道">
-          <div class="channel-bar">
-            <div class="channel-status">
-              <span class="channel-label">当前频道</span>
-              <strong id="current-channel">全局聊天</strong>
+        <div id="group-panel" class="group-panel" hidden>
+          <form id="group-form" class="group-form" novalidate>
+            <label class="sr-only" for="group-name-input">群名</label>
+            <input
+              id="group-name-input"
+              name="group-name"
+              type="text"
+              maxlength="64"
+              autocomplete="off"
+              placeholder="输入群名"
+              aria-describedby="group-feedback"
+            />
+            <div class="group-form-actions">
+              <button id="join-group-button" type="submit" value="apply">申请加入</button>
+              <button id="create-group-button" type="submit" value="create">创建群</button>
             </div>
-            <div class="channel-actions">
-              <button id="global-channel-button" class="global-channel-button" type="button" hidden>
-                ← 回到全局
-              </button>
-              <button
-                id="group-toggle-button"
-                class="group-toggle-button"
-                type="button"
-                aria-expanded="false"
-                aria-controls="group-panel"
-              >
-                群组
-                <span id="group-count" aria-label="已加入群组数量">0</span>
-              </button>
-            </div>
+          </form>
+          <p id="group-feedback" class="group-feedback" role="status" aria-live="polite"></p>
+          <div class="joined-groups-heading">
+            <span>我所在的群</span>
+            <small>点击群名进入群聊</small>
           </div>
-
-          <div id="group-panel" class="group-panel" hidden>
-            <form id="group-form" class="group-form" novalidate>
-              <label class="sr-only" for="group-name-input">群名</label>
-              <input
-                id="group-name-input"
-                name="group-name"
-                type="text"
-                maxlength="64"
-                autocomplete="off"
-                placeholder="输入群名"
-                aria-describedby="group-feedback"
-              />
-              <button id="join-group-button" type="submit">加入/创建群</button>
-            </form>
-            <p id="group-feedback" class="group-feedback" role="status" aria-live="polite"></p>
-            <div class="joined-groups-heading">
-              <span>我所在的群</span>
-              <small>点击群名进入群聊</small>
-            </div>
-            <div id="joined-groups" class="joined-groups" aria-live="polite">
-              <span class="no-groups">尚未加入群组</span>
-            </div>
+          <div id="joined-groups" class="joined-groups" aria-live="polite">
+            <span class="no-groups">尚未加入群组</span>
           </div>
-        </section>
+          <div id="group-requests" class="group-records"></div>
+          <button id="group-manage-button" class="header-btn" type="button" hidden>群管理</button>
+        </div>
 
         <div class="chat-body">
-          <aside id="user-list" class="user-list" aria-label="在线用户">
-            <div class="user-list-header">
-              <span>在线用户</span>
-            </div>
-            <button id="user-item-global" class="user-item active" type="button">
-              <span class="user-status-dot online"></span>
-              <span class="user-item-name">🌐 全局频道</span>
-            </button>
-            <div id="user-list-container" class="user-list-container">
-              <!-- 动态在线用户列表 -->
-            </div>
-          </aside>
-
           <div id="messages" class="messages" role="log" aria-live="polite" aria-relevant="additions">
             <div id="empty-state" class="empty-state">
-              <div class="empty-icon" aria-hidden="true">✦</div>
-              <p>已进入聊天室</p>
-              <span>说声你好，开启今天的对话吧</span>
+              <div class="empty-icon" aria-hidden="true">#</div>
+              <p>还没有消息</p>
+              <span>发条消息，开启对话。</span>
             </div>
             <div id="typing-indicator" class="typing-indicator" hidden aria-live="polite">
               <div class="typing-dots" aria-hidden="true">
@@ -226,16 +223,18 @@
             <div class="search-drawer-header">
               <div class="search-drawer-title">
                 <span aria-hidden="true">🔍</span>
-                <span>消息全文检索</span>
+                <span>查找好友、群组和消息</span>
               </div>
               <button id="close-search-drawer" class="close-drawer-btn" type="button" aria-label="关闭搜索" title="关闭 (Esc)">✕</button>
             </div>
             <div class="search-drawer-bar">
-              <input id="search-input" type="search" placeholder="输入搜索词 (回车检索)..." autocomplete="off" />
-              <button id="search-action-btn" type="button">搜索</button>
+              <input id="search-input" type="search" placeholder="输入名字开头，回车搜消息" aria-label="搜索名字或消息" autocomplete="off" />
+              <button id="search-action-btn" type="button">搜消息</button>
             </div>
+            <p id="contact-feedback" class="contact-feedback" role="status"></p>
+            <div id="contact-suggestions" class="contact-suggestions" aria-label="用户名和群名建议"></div>
             <div id="search-results-list" class="search-results-list">
-              <div class="search-placeholder">输入关键词检索全部公开群聊与消息历史</div>
+              <div class="search-placeholder">可用 @ 查用户，# 查群组。回车搜索全局聊天消息。</div>
             </div>
           </aside>
         </div>
@@ -254,54 +253,68 @@
 
           <label class="sr-only" for="message-input">输入消息</label>
           <p id="voice-feedback" class="voice-feedback" role="status" aria-live="polite" hidden></p>
-          <button
-            id="voice-button"
-            class="voice-button"
-            type="button"
-            aria-label="开始录音"
-            aria-pressed="false"
-          >
-            🎤 语音
-          </button>
-          <button
-            id="image-button"
-            class="image-button"
-            type="button"
-            aria-label="发送图片"
-            title="发送图片 (支持拖拽或 Ctrl+V 直接粘贴图片)"
-          >
-            🖼️ 图片
-          </button>
-          <input id="image-file-input" type="file" accept="image/*" style="display: none;" />
-          <div class="sticker-wrap">
-            <button
-              id="sticker-button"
-              class="sticker-button"
-              type="button"
-              aria-label="打开表情包"
-              aria-expanded="false"
-              aria-controls="sticker-panel"
-            >
-              😊 表情
-            </button>
-            <div id="sticker-panel" class="sticker-panel" role="menu" aria-label="选择表情包" hidden></div>
+          <div class="composer-box">
+            <div class="composer-field">
+              <textarea
+                id="message-input"
+                name="message"
+                rows="1"
+                maxlength="1000"
+                autocomplete="off"
+                enterkeyhint="send"
+                placeholder="输入消息…"
+              ></textarea>
+            </div>
+            <div class="composer-toolbar">
+              <button
+                id="voice-button"
+                class="voice-button"
+                type="button"
+                aria-label="开始录音"
+                aria-pressed="false"
+              >
+                🎤 语音
+              </button>
+              <button
+                id="image-button"
+                class="image-button"
+                type="button"
+                aria-label="发送图片"
+                title="发送图片 (支持拖拽或 Ctrl+V 直接粘贴图片)"
+              >
+                🖼️ 图片
+              </button>
+              <input id="image-file-input" type="file" accept="image/*" style="display: none;" />
+              <div class="sticker-wrap">
+                <button
+                  id="sticker-button"
+                  class="sticker-button"
+                  type="button"
+                  aria-label="打开表情包"
+                  aria-expanded="false"
+                  aria-controls="sticker-panel"
+                >
+                  😊 表情
+                </button>
+                <div id="sticker-panel" class="sticker-panel" role="group" aria-label="表情包" hidden>
+                  <div id="sticker-builtins" class="sticker-grid" aria-label="内置表情"></div>
+                  <div class="sticker-heading">
+                    <strong>自定义表情</strong>
+                    <button id="sticker-manage" type="button" aria-pressed="false" hidden>管理</button>
+                    <button id="sticker-add" type="button">＋ 添加</button>
+                    <input id="sticker-file" type="file" accept=".png,.jpg,.jpeg,.gif,.webp" hidden>
+                  </div>
+                  <div id="sticker-custom" class="sticker-grid" aria-label="已收藏表情"></div>
+                  <p id="sticker-status" class="sticker-status" role="status"></p>
+                </div>
+              </div>
+              <span class="composer-hint" aria-hidden="true">Enter 发送 · Shift+Enter 换行</span>
+              <button id="send-button" class="send-button" type="submit" aria-label="发送消息" disabled>
+                <span>发送</span>
+                <span aria-hidden="true">↑</span>
+              </button>
+            </div>
           </div>
-          <div class="composer-field">
-            <textarea
-              id="message-input"
-              name="message"
-              rows="1"
-              maxlength="1000"
-              autocomplete="off"
-              enterkeyhint="send"
-              placeholder="输入消息… (支持 Markdown / 代码块 / 粘贴图片)"
-            ></textarea>
-            <span class="composer-hint" aria-hidden="true">Enter 发送 · Shift+Enter 换行</span>
-          </div>
-          <button id="send-button" class="send-button" type="submit" aria-label="发送消息" disabled>
-            <span>发送</span>
-            <span aria-hidden="true">↑</span>
-          </button>
         </form>
       </section>
 
@@ -371,6 +384,86 @@
       </div>
     </main>
 
-    <script src="app.js?v=2.2" defer></script>
+    <dialog id="friend-requests-dialog" class="group-manage-dialog" aria-labelledby="friend-requests-title">
+      <header>
+        <h2 id="friend-requests-title">好友申请</h2>
+        <form method="dialog"><button class="header-btn" type="submit">关闭</button></form>
+      </header>
+      <p id="friend-requests-status" class="group-feedback" role="status"></p>
+      <div id="friend-requests-list" class="group-records"></div>
+    </dialog>
+    <dialog id="request-reason-dialog" class="group-manage-dialog" aria-labelledby="request-reason-title">
+      <header><h2 id="request-reason-title">填写申请理由</h2></header>
+      <form id="request-reason-form" class="request-reason-form">
+        <label for="request-reason-input">申请理由</label>
+        <textarea id="request-reason-input" rows="3" maxlength="200" placeholder="介绍一下自己，或说明为什么想加入" required></textarea>
+        <p id="request-reason-status" class="group-feedback" role="status"></p>
+        <div class="group-form-actions">
+          <button class="header-btn" type="submit">发送申请</button>
+          <button id="request-reason-cancel" class="header-btn" type="button">取消</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="group-manage-dialog" class="group-manage-dialog" aria-labelledby="group-manage-title">
+      <header>
+        <h2 id="group-manage-title">群管理</h2>
+        <form method="dialog"><button class="header-btn" type="submit">关闭</button></form>
+      </header>
+      <p id="group-manage-status" class="group-feedback" role="status"></p>
+      <div id="group-details" class="group-records"></div>
+    </dialog>
+    <dialog id="assistant-dialog" aria-labelledby="assistant-title">
+      <div class="assistant-heading">
+        <div class="assistant-identity">
+          <span class="assistant-icon" aria-hidden="true">✦</span>
+          <div>
+            <h2 id="assistant-title">AI 工作台</h2>
+            <p>资料整理 · 实时查询</p>
+          </div>
+        </div>
+        <form method="dialog"><button class="assistant-close header-btn" aria-label="关闭 AI 工作台" title="关闭 (Esc)">×</button></form>
+      </div>
+      <div class="assistant-body">
+        <form id="assistant-form" class="assistant-form">
+          <label class="assistant-task">任务类型
+            <select id="assistant-action">
+              <option value="organize">整理资料与待办</option>
+              <option value="report">生成 Markdown 报告</option>
+              <option value="chart">生成柱状图</option>
+              <option value="weather">查询城市天气</option>
+              <option value="news">今日国际新闻</option>
+            </select>
+          </label>
+          <div id="assistant-material" class="assistant-fields">
+            <label id="assistant-instruction-label">处理要求
+              <textarea id="assistant-instruction" rows="3" maxlength="600" placeholder="例如：按主题整理，列出负责人和截止时间"></textarea>
+            </label>
+            <label>本地文件（可选）
+              <input id="assistant-file" type="file" accept=".txt,.md,.csv,.tsv,.json,.log">
+            </label>
+            <label class="assistant-checkbox">
+              <input id="assistant-chat" type="checkbox">
+              使用当前对话中最近 50 条已加载的文本消息
+            </label>
+            <p id="assistant-material-hint" class="assistant-hint"></p>
+          </div>
+          <label id="assistant-city-label" hidden>城市
+            <input id="assistant-city" type="text" maxlength="40" placeholder="例如：广州或 Guangzhou">
+          </label>
+          <p id="assistant-news-hint" class="assistant-hint" hidden>按设备时区筛选 BBC 当日发布的国际新闻，附原文链接。</p>
+          <div class="assistant-actions">
+            <button id="assistant-run" type="submit" class="primary-button">运行任务</button>
+            <button id="assistant-download" type="button" class="header-btn" hidden>下载结果</button>
+          </div>
+        </form>
+        <p id="assistant-status" class="assistant-hint" role="status"></p>
+        <div class="assistant-output">
+          <h3>任务结果</h3>
+          <div id="assistant-result" class="assistant-result" hidden></div>
+        </div>
+      </div>
+    </dialog>
+    <script src="app.js?v=2.9" defer></script>
+    <script src="assistant.js?v=2.9" defer></script>
   </body>
 </html>

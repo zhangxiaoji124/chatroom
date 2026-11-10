@@ -2,11 +2,13 @@
 #include <string>
 #include <memory>
 #include <vector>
+#include <atomic>
 #include "chat/user_manager.hpp"
 #include "chat/ws_handler.hpp"
 #include "chat/storage.hpp"
 #include "chat/rate_limiter.hpp"
 #include "chat/cluster_manager.hpp"
+#include "chat/external_services.hpp"
 
 namespace chat {
 
@@ -21,6 +23,10 @@ public:
     // 启动服务器（阻塞，直到收到退出信号；Ctrl+C 退出）。
     void run();
 
+    // 线程安全地停止监听，使 run() 返回并由析构流程回收后台资源。
+    void stop();
+    bool running() const { return running_.load(); }
+
     // 供测试与扩展：暴露内部组件。
     UserManager&    users()        { return users_; }
     WsHandler&      ws()           { return ws_; }
@@ -31,13 +37,17 @@ public:
     // 动态添加集群节点
     void add_peer(const std::string& peer_url) { cluster_.add_peer(peer_url); }
 
+    // 主动向对等节点发起数据追赶同步（拉取历史账号与消息）
+    void catchup_from_peers();
+
 private:
     int port_;
-    bool running_;
+    std::atomic<bool> running_{false};
     StorageManager storage_;
     RateLimiter rate_limiter_;
     UserManager users_;
     WsHandler   ws_;
+    ExternalServices external_services_;
     ClusterManager cluster_;
 
     // 注册所有 HTTP + WebSocket 路由（含集群接口 /api/cluster/*）。

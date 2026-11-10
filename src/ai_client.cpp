@@ -1,20 +1,42 @@
 #include "chat/ai_client.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <fstream>
+#include <iostream>
 #include <optional>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace {
 
-constexpr DWORD kCurlProcessTimeoutMs = 17000;
+#ifdef _WIN32
+constexpr DWORD kCurlProcessTimeoutMs = 32000;
+constexpr DWORD kPublicSourceProcessTimeoutMs = 8500;
+#endif
 std::atomic_uint64_t temp_file_sequence{0};
+
+uint64_t current_process_id() {
+#ifdef _WIN32
+    return static_cast<uint64_t>(GetCurrentProcessId());
+#else
+    return static_cast<uint64_t>(getpid());
+#endif
+}
 
 std::string trim_ascii(std::string value) {
     const auto is_space = [](unsigned char character) {
@@ -43,6 +65,7 @@ std::string curl_config_quote(std::string_view value) {
     return quoted;
 }
 
+#ifdef _WIN32
 class Handle {
 public:
     Handle() = default;
@@ -76,11 +99,12 @@ public:
 private:
     HANDLE handle_ = nullptr;
 };
+#endif
 
 class TemporaryFilePair {
 public:
     TemporaryFilePair() {
-        const auto id = std::to_string(GetCurrentProcessId()) + "_" +
+        const auto id = std::to_string(current_process_id()) + "_" +
                         std::to_string(temp_file_sequence.fetch_add(1));
         const auto directory = std::filesystem::temp_directory_path();
         request_path = directory / ("chatroom_ai_request_" + id + ".json");
@@ -98,6 +122,7 @@ public:
     std::filesystem::path response_path;
 };
 
+#ifdef _WIN32
 bool write_all(HANDLE pipe, std::string_view content) {
     std::size_t offset = 0;
     while (offset < content.size()) {
@@ -113,7 +138,33 @@ bool write_all(HANDLE pipe, std::string_view content) {
     }
     return true;
 }
+#else
+bool write_all(int pipe_fd, std::string_view content) {
+    std::size_t offset = 0;
+    while (offset < content.size()) {
+        const ssize_t written = ::write(pipe_fd, content.data() + offset,
+                                        content.size() - offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return false;
+        offset += static_cast<std::size_t>(written);
+    }
+    return true;
+}
 
+std::string read_pipe(int pipe_fd) {
+    std::string output;
+    char buffer[1024];
+    while (true) {
+        const ssize_t count = ::read(pipe_fd, buffer, sizeof(buffer));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        output.append(buffer, static_cast<std::size_t>(count));
+    }
+    return output;
+}
+#endif
+
+#ifdef _WIN32
 std::string read_pipe(HANDLE pipe) {
     std::string output;
     char buffer[1024];
@@ -123,6 +174,7 @@ std::string read_pipe(HANDLE pipe) {
     }
     return output;
 }
+#endif
 
 std::optional<long> trailing_http_status(const std::string& output) {
     std::size_t end = output.size();
@@ -146,17 +198,34 @@ std::optional<long> trailing_http_status(const std::string& output) {
 struct CurlResult {
     bool launched = false;
     bool timed_out = false;
-    DWORD exit_code = 1;
+    int exit_code = 1;
     std::optional<long> http_status;
     std::string body;
     std::string diagnostic;
 };
 
-CurlResult run_curl(const std::string& api_key, const std::string& request_body) {
+std::string make_curl_config(std::string_view url, const std::string& api_key,
+                             const TemporaryFilePair& files) {
+    std::string config = "url = " + curl_config_quote(url) + "\n";
+    if (!api_key.empty()) {
+        config += "request = \"POST\"\n"
+                  "header = " + curl_config_quote("Authorization: Bearer " + api_key) +
+                  "\nheader = \"Content-Type: application/json\"\n"
+                  "data-binary = " + curl_config_quote("@" + files.request_path.generic_string()) + "\n";
+    }
+    return config + "output = " + curl_config_quote(files.response_path.generic_string()) +
+           "\nconnect-timeout = 4\nmax-time = " + (api_key.empty() ? "7" : "30") +
+           "\nmax-filesize = 524288\n"
+           "silent\nshow-error\nwrite-out = \"\\n%{http_code}\"\n";
+}
+
+#ifdef _WIN32
+CurlResult run_curl(std::string_view url, const std::string& api_key,
+                    const std::string& request_body) {
     CurlResult result;
     TemporaryFilePair files;
 
-    {
+    if (!api_key.empty()) {
         std::ofstream request(files.request_path,
                               std::ios::binary | std::ios::trunc);
         request.write(request_body.data(),
@@ -201,7 +270,7 @@ CurlResult run_curl(const std::string& api_key, const std::string& request_body)
 
     PROCESS_INFORMATION process{};
     std::vector<wchar_t> command{
-        L'c', L'u', L'r', L'l', L'.', L'e', L'x', L'e', L' ', L'-', L'-',
+        L'c', L'u', L'r', L'l', L'.', L'e', L'x', L'e', L' ', L'-', L'q', L' ', L'-', L'-',
         L'c', L'o', L'n', L'f', L'i', L'g', L' ', L'-', L'\0'};
     if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
                         CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
@@ -214,17 +283,7 @@ CurlResult run_curl(const std::string& api_key, const std::string& request_body)
     stdin_read.reset();
     output_write.reset();
 
-    const std::string request_path = files.request_path.generic_string();
-    const std::string response_path = files.response_path.generic_string();
-    const std::string config =
-        "url = \"https://api.deepseek.com/chat/completions\"\n"
-        "request = \"POST\"\n"
-        "header = " + curl_config_quote("Authorization: Bearer " + api_key) +
-        "\nheader = \"Content-Type: application/json\"\n"
-        "data-binary = " + curl_config_quote("@" + request_path) +
-        "\noutput = " + curl_config_quote(response_path) +
-        "\nconnect-timeout = 5\nmax-time = 15\n"
-        "silent\nshow-error\nwrite-out = \"\\n%{http_code}\"\n";
+    const std::string config = make_curl_config(url, api_key, files);
 
     const bool config_written = write_all(stdin_write.get(), config);
     stdin_write.reset();
@@ -235,14 +294,16 @@ CurlResult run_curl(const std::string& api_key, const std::string& request_body)
         return result;
     }
 
-    const DWORD wait_result =
-        WaitForSingleObject(process_handle.get(), kCurlProcessTimeoutMs);
+    const DWORD wait_result = WaitForSingleObject(
+        process_handle.get(), api_key.empty() ? kPublicSourceProcessTimeoutMs : kCurlProcessTimeoutMs);
     if (wait_result == WAIT_TIMEOUT) {
         result.timed_out = true;
         TerminateProcess(process_handle.get(), 1);
         WaitForSingleObject(process_handle.get(), 1000);
     }
-    GetExitCodeProcess(process_handle.get(), &result.exit_code);
+    DWORD process_exit_code = 1;
+    GetExitCodeProcess(process_handle.get(), &process_exit_code);
+    result.exit_code = static_cast<int>(process_exit_code);
     result.diagnostic = trim_ascii(read_pipe(output_read.get()));
     result.http_status = trailing_http_status(result.diagnostic);
 
@@ -253,10 +314,107 @@ CurlResult run_curl(const std::string& api_key, const std::string& request_body)
     }
     return result;
 }
+#else
+CurlResult run_curl(std::string_view url, const std::string& api_key,
+                    const std::string& request_body) {
+    CurlResult result;
+    TemporaryFilePair files;
+    if (!api_key.empty()) {
+        std::ofstream request(files.request_path, std::ios::binary | std::ios::trunc);
+        request.write(request_body.data(), static_cast<std::streamsize>(request_body.size()));
+        if (!request) {
+            result.diagnostic = "cannot write curl request file";
+            return result;
+        }
+    }
+
+    int input_pipe[2] = {-1, -1};
+    int output_pipe[2] = {-1, -1};
+    if (::pipe(input_pipe) != 0 || ::pipe(output_pipe) != 0) {
+        if (input_pipe[0] >= 0) ::close(input_pipe[0]);
+        if (input_pipe[1] >= 0) ::close(input_pipe[1]);
+        if (output_pipe[0] >= 0) ::close(output_pipe[0]);
+        if (output_pipe[1] >= 0) ::close(output_pipe[1]);
+        result.diagnostic = "cannot create curl pipes";
+        return result;
+    }
+
+    const pid_t child = ::fork();
+    if (child < 0) {
+        for (const int fd : {input_pipe[0], input_pipe[1], output_pipe[0], output_pipe[1]}) ::close(fd);
+        result.diagnostic = "cannot fork curl process";
+        return result;
+    }
+    if (child == 0) {
+        ::dup2(input_pipe[0], STDIN_FILENO);
+        ::dup2(output_pipe[1], STDOUT_FILENO);
+        ::dup2(output_pipe[1], STDERR_FILENO);
+        for (const int fd : {input_pipe[0], input_pipe[1], output_pipe[0], output_pipe[1]}) ::close(fd);
+        ::execlp("curl", "curl", "-q", "--config", "-", static_cast<char*>(nullptr));
+        _exit(127);
+    }
+
+    result.launched = true;
+    ::close(input_pipe[0]);
+    ::close(output_pipe[1]);
+    const std::string config = make_curl_config(url, api_key, files);
+
+    if (!write_all(input_pipe[1], config)) {
+        ::close(input_pipe[1]);
+        ::kill(child, SIGTERM);
+        ::waitpid(child, nullptr, 0);
+        ::close(output_pipe[0]);
+        result.diagnostic = "cannot send configuration to curl";
+        return result;
+    }
+    ::close(input_pipe[1]);
+    result.diagnostic = trim_ascii(read_pipe(output_pipe[0]));
+    ::close(output_pipe[0]);
+
+    int status = 0;
+    if (::waitpid(child, &status, 0) < 0) {
+        result.diagnostic = "cannot wait for curl process";
+        return result;
+    }
+    result.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    result.http_status = trailing_http_status(result.diagnostic);
+
+    std::ifstream response(files.response_path, std::ios::binary);
+    if (response) {
+        result.body.assign(std::istreambuf_iterator<char>(response),
+                           std::istreambuf_iterator<char>());
+    }
+    return result;
+}
+#endif
 
 } // namespace
 
 namespace chat {
+
+std::optional<std::string> fetch_assistant_source(std::string_view url) {
+    constexpr int max_attempts = 2;
+    const auto host = url.substr(8, url.find('/', 8) - 8);
+    for (int attempt = 1; attempt <= max_attempts; ++attempt) {
+        CurlResult response = run_curl(url, {}, {});
+        const auto status = response.http_status.value_or(0);
+        if (response.exit_code == 0 && status == 200 &&
+            !response.body.empty() && response.body.size() <= 524288) {
+            return std::move(response.body);
+        }
+        std::cerr << "[Assistant source] " << host << " attempt=" << attempt
+                  << " curl=" << response.exit_code << " http=" << status
+                  << " bytes=" << response.body.size() << '\n';
+        const auto code = response.exit_code;
+        const bool transient = response.timed_out || status == 408 || status == 429 ||
+            (status >= 500 && status < 600) ||
+            (response.launched && (code == 5 || code == 6 || code == 7 || code == 18 ||
+                                   code == 28 || code == 35 || code == 52 || code == 55 || code == 56));
+        if (!transient || attempt == max_attempts) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    return std::nullopt;
+}
 
 std::string load_deepseek_api_key(const std::filesystem::path& path) {
     // 1. 优先读取系统环境变量 DEEPSEEK_API_KEY
@@ -305,10 +463,13 @@ AiCompletionResult request_deepseek_completion(const std::string& api_key,
         return {false, {}, "DeepSeek API key is not configured"};
     }
 
-    const json request{{"model", "deepseek-chat"},
+    const json request{{"model", "deepseek-flash"},
                        {"messages", messages},
+                       {"thinking", {{"type", "disabled"}}},
+                       {"max_tokens", 1800},
                        {"stream", false}};
-    const CurlResult curl = run_curl(api_key, request.dump());
+    const CurlResult curl = run_curl(
+        "https://api.deepseek.com/chat/completions", api_key, request.dump());
     if (!curl.launched) {
         return {false, {}, curl.diagnostic};
     }

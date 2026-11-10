@@ -19,6 +19,8 @@ logs/
 .vscode/
 .system_generated/
 .gemini/
+__pycache__/
+*.py[cod]
 *.tmp
 *.bak
 .DS_Store

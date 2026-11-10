@@ -39,6 +39,31 @@ let nextRefreshAt = Date.now() + refreshIntervalMs;
 let autoRefreshTimer = null;
 let clockTimer = null;
 let isRefreshing = false;
+let adminToken = "";
+let adminTokenPrompt = null;
+
+try {
+  adminToken = sessionStorage.getItem("chatroom_admin_token") || "";
+} catch {}
+
+async function requestAdminToken() {
+  if (adminToken) return adminToken;
+  if (!adminTokenPrompt) {
+    adminTokenPrompt = Promise.resolve().then(() => {
+      const value = window.prompt("请输入 CHATROOM_ADMIN_TOKEN 管理员令牌")?.trim() || "";
+      if (value) {
+        adminToken = value;
+        try {
+          sessionStorage.setItem("chatroom_admin_token", value);
+        } catch {}
+      }
+      return value;
+    }).finally(() => {
+      adminTokenPrompt = null;
+    });
+  }
+  return adminTokenPrompt;
+}
 
 function formatClock(date) {
   return date.toLocaleTimeString("zh-CN", {
@@ -118,15 +143,25 @@ async function fetchJson(url, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(url, {
-      ...options,
-      headers: {
-        Accept: "application/json",
-        ...(options.headers || {}),
-      },
-      cache: "no-store",
-      signal: controller.signal,
-    });
+    const isAdminRequest = url.startsWith("/api/admin/");
+    const send = () => fetch(url, {
+        ...options,
+        headers: {
+          Accept: "application/json",
+          ...(adminToken && isAdminRequest ? { "X-Admin-Token": adminToken } : {}),
+          ...(options.headers || {}),
+        },
+        cache: "no-store",
+        signal: controller.signal,
+      });
+    let response = await send();
+    if (response.status === 401 && isAdminRequest) {
+      adminToken = "";
+      try {
+        sessionStorage.removeItem("chatroom_admin_token");
+      } catch {}
+      if (await requestAdminToken()) response = await send();
+    }
     if (!response.ok) {
       let errText = `HTTP ${response.status}`;
       try {
