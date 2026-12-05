@@ -79,6 +79,8 @@ struct ExternalServices::Impl {
             return false;
         }
         constexpr const char* schema_sql = R"(
+            BEGIN;
+            SELECT pg_advisory_xact_lock(629147819, 1);
             CREATE TABLE IF NOT EXISTS chatroom_events (
                 event_id TEXT PRIMARY KEY,
                 origin_node_id TEXT NOT NULL,
@@ -121,6 +123,7 @@ struct ExternalServices::Impl {
                 ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN NOT NULL DEFAULT FALSE;
             CREATE INDEX IF NOT EXISTS idx_chatroom_accounts_last_login
                 ON chatroom_accounts(last_login DESC);
+            COMMIT;
         )";
         PGresult* result = PQexec(postgres, schema_sql);
         const bool ok = result != nullptr &&

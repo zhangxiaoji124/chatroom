@@ -418,7 +418,8 @@ bool ClusterManager::send_event_to_peer(const std::string& base_url, const json&
     try {
         httplib::Client cli(base_url);
         cli.set_connection_timeout(std::chrono::milliseconds(500));
-        cli.set_read_timeout(std::chrono::milliseconds(1000));
+        cli.set_read_timeout(payload.value("type", "") == "file"
+            ? std::chrono::seconds(120) : std::chrono::seconds(1));
         httplib::Headers headers;
         if (!shared_token_.empty()) headers.emplace("X-Cluster-Token", shared_token_);
         auto res = cli.Post("/api/cluster/event", headers, payload.dump(), "application/json");

@@ -1,11 +1,11 @@
 // Service Worker for Chatroom PWA
-const CACHE_NAME = "chatroom-v2.12";
+const CACHE_NAME = "chatroom-v2.13";
 const ASSETS_TO_CACHE = [
   "/",
   "/index.html",
   "/style.css?v=2.10",
   "/assistant.css?v=2.10",
-  "/app.js?v=2.12",
+  "/app.js?v=2.13",
   "/assistant.js?v=2.10",
   "/manifest.json",
   "/icons/icon-192.png",

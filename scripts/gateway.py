@@ -17,7 +17,10 @@ import socket
 import select
 import threading
 import argparse
+import http.client
+import shutil
 import urllib.request
+import urllib.parse
 import json
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -26,11 +29,21 @@ class BackendNode:
         self.host = host
         self.port = port
         self.base_url = f"http://{host}:{port}"
+        self.node_id = ""
         self.alive = False
         self.online_users = 0
         self.latency_ms = 0
         self.last_check = 0
         self.active_conns = 0
+
+
+def request_body(stream, length):
+    while length:
+        chunk = stream.read(min(length, 64 * 1024))
+        if not chunk:
+            raise ConnectionError("Incomplete request body")
+        yield chunk
+        length -= len(chunk)
 
 class GatewayState:
     def __init__(self, backends):
@@ -54,12 +67,14 @@ class GatewayState:
                 t0 = time.time()
                 alive = False
                 online = 0
+                node_id = ""
                 try:
                     req = urllib.request.Request(f"{node.base_url}/api/cluster/ping")
                     with urllib.request.urlopen(req, timeout=1.5) as resp:
                         if resp.status == 200:
                             data = json.loads(resp.read().decode('utf-8'))
                             online = data.get("online_users", 0)
+                            node_id = data.get("node_id", "")
                             alive = True
                 except Exception:
                     alive = False
@@ -68,6 +83,7 @@ class GatewayState:
                     if alive:
                         node.failed_count = 0
                         node.alive = True
+                        node.node_id = node_id
                     else:
                         node.failed_count = getattr(node, 'failed_count', 0) + 1
                         if node.failed_count >= 2:
@@ -107,6 +123,9 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        self._proxy_request()
+
+    def do_HEAD(self):
         self._proxy_request()
 
     def do_POST(self):
@@ -149,52 +168,70 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
             return
 
         # 普通 HTTP 请求代理
-        target = self.gateway_state.get_healthy_node()
-        url = f"{target.base_url}{self.path}"
-        content_length = int(self.headers.get('Content-Length', 0))
-        body = self.rfile.read(content_length) if content_length > 0 else None
-
-        req = urllib.request.Request(url, data=body, method=self.command)
-        for k, v in self.headers.items():
-            if k.lower() not in ('host', 'content-length', 'connection', 'x-forwarded-for', 'x-forwarded-host'):
-                req.add_header(k, v)
-        req.add_header('Host', f"{target.host}:{target.port}")
-        req.add_header('X-Forwarded-For', self.client_address[0])
-        req.add_header('X-Forwarded-Host', self.headers.get("Host", ""))
+        parsed = urllib.parse.urlsplit(self.path)
+        media_query = urllib.parse.parse_qs(parsed.query)
+        hint = media_query.get("node_port", [""])[0]
+        requested_node = media_query.get("node_id", [""])[0]
+        if parsed.path == "/api/upload/file" or parsed.path.startswith("/api/voice/"):
+            candidates = [node for node in self.gateway_state.nodes if str(node.port) == hint]
+            if requested_node:
+                matching = [node for node in candidates if node.node_id == requested_node]
+                if matching or len(candidates) > 1:
+                    candidates = matching
+            if hint and len(candidates) != 1:
+                self.send_error(503, "Media session node is unavailable")
+                return
+        else:
+            candidates = []
+        target = candidates[0] if candidates else self.gateway_state.get_healthy_node()
+        lengths = self.headers.get_all("Content-Length", [])
+        if self.headers.get("Transfer-Encoding") or len(lengths) > 1 or (lengths and not lengths[0].isdigit()):
+            self.send_error(400, "Invalid request body length")
+            return
+        content_length = int(lengths[0]) if lengths else 0
+        maximum = 100 * 1024 * 1024 if parsed.path == "/api/upload/file" else 10 * 1024 * 1024
+        if content_length > maximum:
+            self.send_error(413)
+            return
+        headers = {
+            k: v for k, v in self.headers.items()
+            if k.lower() not in ("host", "content-length", "connection", "x-forwarded-for", "x-forwarded-host")
+        }
+        headers.update({
+            "Host": f"{target.host}:{target.port}",
+            "Connection": "close",
+            "X-Forwarded-For": self.client_address[0],
+            "X-Forwarded-Host": self.headers.get("Host", ""),
+        })
+        if lengths:
+            headers["Content-Length"] = lengths[0]
+        body = request_body(self.rfile, content_length) if content_length else None
 
         with self.gateway_state.lock:
             target.active_conns += 1
+        connection = http.client.HTTPConnection(target.host, target.port, timeout=30)
+        response_started = False
         try:
-            with urllib.request.urlopen(req, timeout=10.0) as upstream:
+            connection.request(self.command, self.path, body=body, headers=headers)
+            with connection.getresponse() as upstream:
                 self.send_response(upstream.status)
                 for k, v in upstream.getheaders():
                     if k.lower() not in ('transfer-encoding', 'connection'):
                         self.send_header(k, v)
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self.wfile.write(upstream.read())
-        except urllib.error.HTTPError as e:
+                response_started = True
+                if self.command != "HEAD":
+                    shutil.copyfileobj(upstream, self.wfile, length=64 * 1024)
+        except (OSError, http.client.HTTPException):
             try:
-                self.send_response(e.code)
-                for k, v in e.headers.items():
-                    if k.lower() not in ('transfer-encoding', 'connection'):
-                        self.send_header(k, v)
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(e.read())
-            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
-                pass
-        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
-            pass
-        except Exception as e:
-            try:
-                self.send_response(502)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": "Bad Gateway", "detail": str(e)}).encode('utf-8'))
-            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                if not response_started:
+                    self.send_error(502, "Upstream connection failed")
+            except OSError:
                 pass
         finally:
+            self.close_connection = True
+            connection.close()
             with self.gateway_state.lock:
                 target.active_conns = max(0, target.active_conns - 1)
 

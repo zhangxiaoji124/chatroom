@@ -80,9 +80,12 @@ constexpr std::size_t kMaxAdminMessageLimit = 10000;
 constexpr std::size_t kMaxHistoryMessageLimit = 1000;
 constexpr std::size_t kMaxVoiceUploadBytes = 5U * 1024U * 1024U;
 constexpr std::size_t kMaxImageUploadBytes = 10U * 1024U * 1024U;
-constexpr std::size_t kMaxFileBytes = 2U * 1024U * 1024U;
+constexpr std::size_t kMaxLegacyFileBytes = 2U * 1024U * 1024U;
+constexpr std::size_t kMaxFileBytes = 100U * 1024U * 1024U;
 const std::filesystem::path kFileDirectory{"data/files"};
+const std::filesystem::path kPrivateVoiceDirectory{"data/private-audio"};
 constexpr std::string_view kFileUrlPrefix = "/api/files/";
+constexpr std::string_view kPrivateVoiceUrlPrefix = "/api/voice/";
 
 int hex_digit(char value) {
     if (value >= '0' && value <= '9') return value - '0';
@@ -103,7 +106,7 @@ bool valid_file_id(std::string_view id) {
 }
 
 bool save_file_bytes(const std::string& id, std::string_view hex) {
-    if (!valid_file_id(id) || hex.empty() || hex.size() % 2 || hex.size() > kMaxFileBytes * 2) return false;
+    if (!valid_file_id(id) || hex.empty() || hex.size() % 2 || hex.size() > kMaxLegacyFileBytes * 2) return false;
     std::string bytes;
     bytes.reserve(hex.size() / 2);
     for (std::size_t i = 0; i < hex.size(); i += 2) {
@@ -131,6 +134,75 @@ bool save_file_bytes(const std::string& id, std::string_view hex) {
         }
     }
     std::filesystem::remove(temporary, error);
+    return false;
+}
+
+chat::json read_upload_info(const std::filesystem::path& directory, const std::string& id) {
+    std::ifstream input(directory / (id + ".json"));
+    if (!input) return nullptr;
+    return chat::json::parse(input, nullptr, false);
+}
+
+std::string authenticated_request_user(chat::UserManager& users, const httplib::Request& req) {
+    const auto authorization = req.get_header_value("Authorization");
+    return authorization.starts_with("Bearer ") ? users.verify_token(authorization.substr(7)) : "";
+}
+
+bool fetch_peer_upload(const std::vector<chat::ClusterNode>& nodes, std::string_view self,
+                       const std::string& token, const std::string& id, bool voice,
+                       const std::filesystem::path& directory) {
+    std::error_code error;
+    std::filesystem::create_directories(directory, error);
+    if (error) return false;
+    const auto dest = directory / id;
+    const std::string route = std::string("/api/cluster/media/") + (voice ? "voice/" : "file/") + id;
+    const httplib::Headers headers{{"X-Cluster-Token", token}};
+    for (const auto& node : nodes) {
+        if (node.node_id == self || node.base_url.empty()) continue;
+        httplib::Client cli(node.base_url);
+        cli.set_connection_timeout(2);
+        cli.set_read_timeout(10);
+        chat::json info = nullptr;
+        if (voice) {
+            const auto response = cli.Get(route + ".json", headers);
+            if (!response || response->status != 200) continue;
+            info = chat::json::parse(response->body, nullptr, false);
+            if (!info.is_object()) continue;
+        }
+        const auto temp = directory / (id + "." + make_file_id() + ".tmp");
+        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+        if (!output) return false;
+        std::size_t bytes = 0;
+        const auto maximum = voice ? kMaxVoiceUploadBytes : kMaxFileBytes;
+        const auto response = cli.Get(route, headers,
+            [](const httplib::Response& value) { return value.status == 200; },
+            [&](const char* data, std::size_t length) {
+                if (length > maximum - bytes) return false;
+                output.write(data, static_cast<std::streamsize>(length));
+                bytes += length;
+                return static_cast<bool>(output);
+            });
+        output.close();
+        if (response && response->status == 200 && output && bytes > 0) {
+            std::filesystem::rename(temp, dest, error);
+            if (error && std::filesystem::is_regular_file(dest)) error.clear();
+            if (!error && voice) {
+                const auto meta_tmp = directory / (id + "." + make_file_id() + ".json.tmp");
+                std::ofstream meta(meta_tmp);
+                meta << info.dump();
+                meta.close();
+                if (meta) std::filesystem::rename(meta_tmp, directory / (id + ".json"), error);
+                std::error_code ignored;
+                std::filesystem::remove(meta_tmp, ignored);
+                if (!meta) error = std::make_error_code(std::errc::io_error);
+            }
+            if (!error) {
+                std::filesystem::remove(temp, error);
+                return true;
+            }
+        }
+        std::filesystem::remove(temp, error);
+    }
     return false;
 }
 constexpr std::string_view kVoiceUrlPrefix = "/data/audio/";
@@ -932,8 +1004,18 @@ ChatServer::ChatServer(int port, const std::string& node_id, const std::vector<s
             const auto hex = message.value("file_bytes", "");
             message.erase("file_bytes");
             const auto to = message.value("to", "");
+            const auto size = message.value("size", std::size_t{0});
             if (message.value("url", "") != std::string(kFileUrlPrefix) + id ||
-                !save_file_bytes(id, hex) ||
+                !valid_file_id(id) || size == 0 || size > kMaxFileBytes) {
+                throw std::runtime_error("invalid replicated file");
+            }
+            const auto path = kFileDirectory / id;
+            std::error_code error;
+            if ((!hex.empty() && !save_file_bytes(id, hex)) ||
+                (hex.empty() && !std::filesystem::is_regular_file(path, error) &&
+                    !fetch_peer_upload(cluster_.get_all_nodes(), cluster_.node_id(),
+                                       state.cluster_token, id, false, kFileDirectory)) ||
+                std::filesystem::file_size(path, error) != size ||
                 !storage_.save_message(message, to.empty() ? 1 : 0)) {
                 throw std::runtime_error("cannot store replicated file");
             }
@@ -950,6 +1032,9 @@ ChatServer::ChatServer(int port, const std::string& node_id, const std::vector<s
         } else if (type == "voice" || type == "image") {
             std::string group = data.value("group", "");
             std::string to = data.value("to", "");
+            if (!to.empty() && !storage_.save_message(data, 0)) {
+                throw std::runtime_error("cannot store replicated private media");
+            }
             if (!group.empty()) {
                 std::lock_guard<std::mutex> lock(state.mutex);
                 broadcast_group_locked(state, ws_, group, data.dump());
@@ -960,7 +1045,7 @@ ChatServer::ChatServer(int port, const std::string& node_id, const std::vector<s
             } else {
                 ws_.broadcast_raw(data.dump());
             }
-            append_message(data, &storage_, 1);
+            if (to.empty()) append_message(data, &storage_, 1);
         } else if (type == "group_changed" || type == "contact_changed") {
             const auto target = data.value("target", "");
             std::lock_guard<std::mutex> lock(state.mutex);
@@ -1121,15 +1206,133 @@ void ChatServer::setup_routes() {
         return httplib::Server::HandlerResponse::Unhandled;
     });
 
-    server.set_payload_max_length(kMaxImageUploadBytes);
+    server.set_payload_max_length(kMaxFileBytes);
+    server.Post("/api/upload/file", [this](const httplib::Request& req, httplib::Response& res,
+                                            const httplib::ContentReader& reader) {
+        const auto user = authenticated_request_user(users_, req);
+        if (user.empty()) {
+            res.status = 401;
+            res.set_content(json{{"error", "请重新登录后上传"}}.dump(), "application/json");
+            return;
+        }
+        const auto muted = storage_.muted_until(user);
+        if (!muted || *muted > now_ms()) {
+            res.status = 403;
+            res.set_content(json{{"error", "当前账号无法发送附件"}}.dump(), "application/json");
+            return;
+        }
+        if (!rate_limiter_.allow_message(user)) {
+            res.status = 429;
+            res.set_content(json{{"error", "上传过于频繁，请稍后再试"}}.dump(), "application/json");
+            return;
+        }
+        const bool voice = req.get_param_value("kind") == "voice";
+        const auto target = req.get_param_value("to");
+        const auto mime = voice ? normalized_media_type(req) : "application/octet-stream";
+        if (voice && (target.empty() || target == user || !voice_extension(mime) ||
+            (!users_.has_account(target) && !users_.is_online(target) && !cluster_.is_clustered()))) {
+            res.status = 400;
+            res.set_content(json{{"error", "无效的私聊对象或音频格式"}}.dump(), "application/json");
+            return;
+        }
+        const auto& directory = voice ? kPrivateVoiceDirectory : kFileDirectory;
+        const auto maximum = voice ? kMaxVoiceUploadBytes : kMaxFileBytes;
+        if (req.get_header_value_u64("Content-Length") > maximum) {
+            res.status = 413;
+            res.set_content(json{{"error", "附件超过大小上限"}}.dump(), "application/json");
+            return;
+        }
+        const auto id = make_file_id();
+        std::error_code error;
+        std::filesystem::create_directories(directory, error);
+        if (error) { res.status = 500; return; }
+        const auto blob = directory / id;
+        const auto temporary = directory / (id + ".tmp");
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (!output) { res.status = 500; return; }
+        std::size_t size = 0;
+        bool over_limit = false;
+        const bool read = reader([&](const char* data, std::size_t length) {
+            if (length > maximum - size) {
+                over_limit = true;
+                return false;
+            }
+            output.write(data, static_cast<std::streamsize>(length));
+            size += length;
+            return static_cast<bool>(output);
+        });
+        output.close();
+        if (!read || !output || size == 0) {
+            std::filesystem::remove(temporary, error);
+            res.status = over_limit ? 413 : (output ? 400 : 500);
+            res.set_content(json{{"error", over_limit ? "附件超过大小上限" : "附件未完整上传"}}.dump(),
+                            "application/json");
+            return;
+        }
+        std::filesystem::rename(temporary, blob, error);
+        if (error) {
+            std::filesystem::remove(temporary, error);
+            res.status = 500;
+            return;
+        }
+        const auto info_path = directory / (id + ".json");
+        std::ofstream info(info_path);
+        info << json{{"owner", user}, {"to", target}, {"mime", mime}, {"size", size}}.dump();
+        info.close();
+        if (!info) {
+            std::filesystem::remove(blob, error);
+            std::filesystem::remove(info_path, error);
+            res.status = 500;
+            return;
+        }
+        res.set_content(json{{"file_id", id}, {"size", size}}.dump(), "application/json");
+    });
 
-    server.Get(R"(/api/files/([a-f0-9]{32}))", [](const httplib::Request& req, httplib::Response& res) {
-        std::ifstream input(kFileDirectory / req.matches[1].str(), std::ios::binary);
-        if (!input) { res.status = 404; return; }
+    server.Get(R"(/api/files/([a-f0-9]{32}))", [this](const httplib::Request& req, httplib::Response& res) {
+        const auto id = req.matches[1].str();
+        const auto path = kFileDirectory / id;
+        if (!std::filesystem::is_regular_file(path) &&
+            !fetch_peer_upload(cluster_.get_all_nodes(), cluster_.node_id(),
+                               runtime_for(this).cluster_token, id, false, kFileDirectory)) {
+            res.status = 404;
+            return;
+        }
         res.set_header("Content-Disposition", "attachment");
         res.set_header("X-Content-Type-Options", "nosniff");
         res.set_header("Cache-Control", "private, no-store");
-        res.set_content(std::string((std::istreambuf_iterator<char>(input)), {}), "application/octet-stream");
+        res.set_file_content(path.string(), "application/octet-stream");
+    });
+
+    server.Get(R"(/api/voice/([a-f0-9]{32}))", [this](const httplib::Request& req, httplib::Response& res) {
+        const auto user = authenticated_request_user(users_, req);
+        if (user.empty()) { res.status = 401; return; }
+        const auto id = req.matches[1].str();
+        const auto path = kPrivateVoiceDirectory / id;
+        auto info = read_upload_info(kPrivateVoiceDirectory, id);
+        if ((!info.is_object() || !std::filesystem::is_regular_file(path)) &&
+            fetch_peer_upload(cluster_.get_all_nodes(), cluster_.node_id(),
+                              runtime_for(this).cluster_token, id, true, kPrivateVoiceDirectory)) {
+            info = read_upload_info(kPrivateVoiceDirectory, id);
+        }
+        if (!info.is_object()) { res.status = 404; return; }
+        if (user != info.value("owner", "") && user != info.value("to", "")) {
+            res.status = 403;
+            return;
+        }
+        res.set_header("Cache-Control", "no-store");
+        res.set_header("X-Content-Type-Options", "nosniff");
+        res.set_file_content(path.string(), info.value("mime", "application/octet-stream"));
+    });
+
+    server.Get(R"(/api/cluster/media/(voice|file)/([a-f0-9]{32})(\.json)?)",
+               [this](const httplib::Request& req, httplib::Response& res) {
+        if (!require_cluster_access(req, res, runtime_for(this).cluster_token)) return;
+        const bool voice = req.matches[1].str() == "voice";
+        const bool metadata = req.matches[3].matched;
+        if (metadata && !voice) { res.status = 404; return; }
+        const auto& directory = voice ? kPrivateVoiceDirectory : kFileDirectory;
+        const auto file = directory / (req.matches[2].str() + (metadata ? ".json" : ""));
+        res.set_file_content(file.string(), metadata ? "application/json" : "application/octet-stream");
     });
 
     server.Post("/api/upload/image", [images_dir](const httplib::Request& req,
@@ -2058,6 +2261,8 @@ void ChatServer::setup_routes() {
                         }
                         socket.send(json{
                             {"type", "register_success"},
+                            {"node_id", cluster_.node_id()},
+                            {"port", port_},
                             {"assistant_tools", true},
                             {"group_account", group_account},
                             {"username", username},
@@ -2453,26 +2658,42 @@ void ChatServer::setup_routes() {
                         if (file) {
                             const auto name = frame.value("name", "");
                             const auto body = frame.find("bytes");
-                            if (name.empty() || name.size() > 1024 ||
-                                body == frame.end() || !body->is_string()) {
+                            if (name.empty() || name.size() > 1024) {
                                 send_error("无效的文件");
                                 continue;
                             }
-                            hex = body->get_ref<const std::string&>();
-                            if (hex.empty() || hex.size() > kMaxFileBytes * 2 || hex.size() % 2) {
-                                send_error("文件须在 1 字节至 2 MiB 之间");
-                                continue;
+                            if (body != frame.end() && body->is_string()) {
+                                hex = body->get_ref<const std::string&>();
+                                if (hex.empty() || hex.size() > kMaxLegacyFileBytes * 2 || hex.size() % 2) {
+                                    send_error("当前客户端的发送方式最多支持 2 MiB，请刷新页面");
+                                    continue;
+                                }
+                                file_id = make_file_id();
+                                message["size"] = hex.size() / 2;
+                            } else {
+                                file_id = frame.value("file_id", "");
+                                if (!valid_file_id(file_id)) {
+                                    send_error("非法的文件 ID");
+                                    continue;
+                                }
+                                const auto info = read_upload_info(kFileDirectory, file_id);
+                                if (!info.is_object() || info.value("owner", "") != nickname ||
+                                    !std::filesystem::is_regular_file(kFileDirectory / file_id)) {
+                                    send_error("文件不存在或尚未上传");
+                                    continue;
+                                }
+                                message["size"] = info.value("size", std::size_t{0});
                             }
-                            file_id = make_file_id();
                             message["file_id"] = file_id;
                             message["name"] = name;
-                            message["size"] = hex.size() / 2;
                             message["url"] = std::string(kFileUrlPrefix) + file_id;
                         } else {
                             message["url"] = *url_it;
                         }
                         const auto persist = [&](int is_read, bool* inserted) {
-                            if (!file) return cluster_.persist_message_and_broadcast(kind, message, is_read, inserted);
+                            if (!file || hex.empty()) {
+                                return cluster_.persist_message_and_broadcast(kind, message, is_read, inserted);
+                            }
                             if (!save_file_bytes(file_id, hex)) return false;
                             auto wire = message;
                             wire["file_bytes"] = hex;
@@ -2525,12 +2746,12 @@ void ChatServer::setup_routes() {
                             }
                             const std::string target = to_it->get<std::string>();
                             if (target == nickname) {
-                                send_error("不能给自己发送私聊图片");
+                                send_error("不能给自己发送私聊附件");
                                 continue;
                             }
                             std::lock_guard<std::mutex> lock(state.mutex);
                             const bool is_target_online = state.connections.contains(target);
-                            if (!is_target_online && !cluster_.is_clustered()) {
+                            if (!is_target_online && !users_.has_account(target) && !cluster_.is_clustered()) {
                                 send_error("对方不在线");
                                 continue;
                             }
@@ -2647,6 +2868,37 @@ void ChatServer::setup_routes() {
 
                         if (!rate_limiter_.allow_message(nickname)) {
                             send_error("发送消息过于频繁，已被限流（上限每秒5条）");
+                            continue;
+                        }
+
+                        if (frame.contains("to")) {
+                            const auto target = frame.value("to", "");
+                            const auto id = frame.value("file_id", "");
+                            if (target.empty() || target == nickname || !valid_file_id(id) || frame.contains("group")) {
+                                send_error("私聊语音参数有误");
+                                continue;
+                            }
+                            const auto info = read_upload_info(kPrivateVoiceDirectory, id);
+                            if (!info.is_object() || info.value("owner", "") != nickname ||
+                                info.value("to", "") != target ||
+                                !std::filesystem::is_regular_file(kPrivateVoiceDirectory / id)) {
+                                send_error("找不到该私聊语音");
+                                continue;
+                            }
+                            const json message{
+                                {"type", "voice"}, {"from", nickname}, {"to", target},
+                                {"url", std::string(kPrivateVoiceUrlPrefix) + id}, {"ts", now_ms()},
+                                {"msg_id", frame.value("msg_id", id)},
+                            };
+                            bool inserted = false;
+                            if (!cluster_.persist_message_and_broadcast("voice", message, 0, &inserted)) {
+                                send_error("私聊语音保存失败");
+                                continue;
+                            }
+                            if (inserted) {
+                                ws_.send_raw(target, message.dump());
+                                ws_.send_raw(nickname, message.dump());
+                            }
                             continue;
                         }
 
@@ -2959,6 +3211,12 @@ void ChatServer::setup_routes() {
                                                         {"info", "对方当前离线，已保存为离线留言"},
                                                         {"ts", now_ms()}}.dump());
                         }
+                    } else if (type == "dm_history") {
+                        if (nickname.empty()) continue;
+                        const auto peer = frame.value("peer", "");
+                        if (peer.empty() || peer == nickname) continue;
+                        socket.send(json{{"type", "dm_history"}, {"peer", peer},
+                                         {"messages", storage_.dm_history(nickname, peer, 100)}}.dump());
                     } else if (type == "mark_read") {
                         if (nickname.empty()) continue;
                         const std::string from_user = frame.value("from", "");

@@ -110,7 +110,7 @@ def main():
             wait_dependencies(second_port)
 
             # 改密必须撤销 Redis 中该用户的所有共享会话。
-            account_user = f"RedisSessionResetUser_{int(time.time() * 1000)}"
+            account_user = f"RedisReset_{int(time.time() * 1000)}"
             registration_socket = SimpleWebSocket(port)
             registration_socket.send(json.dumps({
                 "type": "register",

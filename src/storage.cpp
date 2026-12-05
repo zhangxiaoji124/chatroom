@@ -730,7 +730,7 @@ bool StorageManager::save_message_with_outbox(
     std::string channel = "global";
     if (!group_name.empty()) {
         channel = "group";
-    } else if (msg_type == "dm" || (msg_type == "file" && !to_user.empty())) {
+    } else if (msg_type == "dm" || !to_user.empty()) {
         channel = "dm";
     }
 
@@ -886,6 +886,30 @@ std::vector<json> StorageManager::get_recent_messages(std::size_t limit,
     // 反转为时间递增顺序，便于前端直接顺序展示
     std::reverse(list.begin(), list.end());
     return list;
+}
+
+std::vector<json> StorageManager::dm_history(const std::string& user, const std::string& peer,
+                                             std::size_t limit) {
+    std::lock_guard<std::mutex> lock(db_mutex_);
+    std::vector<json> messages;
+    sqlite3_stmt* raw = nullptr;
+    if (!db_ || sqlite3_prepare_v2(db_, R"(
+        SELECT raw_json FROM messages
+        WHERE channel = 'dm' AND
+              ((from_user = ?1 AND to_user = ?2) OR (from_user = ?2 AND to_user = ?1))
+        ORDER BY timestamp DESC, id DESC LIMIT ?3
+    )", -1, &raw, nullptr) != SQLITE_OK) return messages;
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(raw, sqlite3_finalize);
+    sqlite3_bind_text(stmt.get(), 1, user.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt.get(), 2, peer.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt.get(), 3, static_cast<sqlite3_int64>(limit));
+    while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        const auto* data = reinterpret_cast<const char*>(sqlite3_column_text(stmt.get(), 0));
+        if (!data) continue;
+        auto message = json::parse(data, nullptr, false);
+        if (message.is_object()) messages.push_back(std::move(message));
+    }
+    return messages;
 }
 
 std::size_t StorageManager::message_count() {

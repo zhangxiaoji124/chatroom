@@ -29,6 +29,7 @@ const messageForm = document.querySelector("#message-form");
 const messageInput = document.querySelector("#message-input");
 const sendButton = document.querySelector("#send-button");
 const voiceButton = document.querySelector("#voice-button");
+const voiceFileInput = document.querySelector("#voice-file-input");
 const voiceFeedback = document.querySelector("#voice-feedback");
 const stickerButton = document.querySelector("#sticker-button");
 const stickerPanel = document.querySelector("#sticker-panel");
@@ -91,6 +92,8 @@ const submitResetBtn = document.querySelector("#submit-reset-btn");
 let currentAuthMode = "login"; // "login" | "register" | "guest" | "token"
 let currentPassword = "";
 let sessionToken = localStorage.getItem("chatroom_token") || "";
+let mediaNodePort = null;
+let mediaNodeId = "";
 const pendingAckTimers = new Map();
 
 let desktopNotificationEnabled = localStorage.getItem("chatroom_notify") === "enabled";
@@ -766,12 +769,32 @@ async function uploadAndSendImage(file) {
 }
 
 fileButton.addEventListener("click", () => chatFileInput.click());
+function mediaRoute(path, params = {}) {
+  const query = new URLSearchParams(params);
+  if (mediaNodePort) query.set("node_port", mediaNodePort);
+  if (mediaNodeId) query.set("node_id", mediaNodeId);
+  return query.size ? path + "?" + query.toString() : path;
+}
+
+async function uploadAttachment(blob, params, contentType = "application/octet-stream") {
+  const response = await fetch(mediaRoute("/api/upload/file", params), {
+    method: "POST",
+    headers: { "Content-Type": contentType, Authorization: "Bearer " + sessionToken },
+    body: blob,
+  });
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !result?.file_id) {
+    throw new Error(result?.error || "附件上传失败（HTTP " + response.status + "）");
+  }
+  return result.file_id;
+}
+
 chatFileInput.addEventListener("change", async () => {
   const file = chatFileInput.files[0];
   chatFileInput.value = "";
   if (!file || !hasJoined || socket?.readyState !== WebSocket.OPEN) return;
-  if (!file.size || file.size > 2 * 1024 * 1024) {
-    showVoiceFeedback("文件须在 1 字节至 2 MiB 之间", true);
+  if (!file.size || file.size > 100 * 1024 * 1024) {
+    showVoiceFeedback("文件须在 1 字节至 100 MiB 之间", true);
     return;
   }
   const connection = socket;
@@ -779,14 +802,14 @@ chatFileInput.addEventListener("change", async () => {
   const group = activeGroup;
   const to = activeDm;
   const reply = activeReplyTo;
+  fileButton.disabled = true;
+  fileButton.textContent = "📎 上传中…";
   try {
-    const body = new Uint8Array(await file.arrayBuffer());
-    const digits = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
-    const bytes = Array.from(body, byte => digits[byte]).join("");
+    const fileId = await uploadAttachment(file);
     if (connection !== socket || connection.readyState !== WebSocket.OPEN || channel !== getChannelKey()) {
       throw new Error("聊天已切换，请重新选择文件");
     }
-    const payload = { type: "file_send", name: file.name, bytes, msg_id: `${Date.now()}_${nickname}` };
+    const payload = { type: "file_send", name: file.name, file_id: fileId, msg_id: fileId };
     if (group) payload.group = group;
     if (to) payload.to = to;
     if (reply) payload.reply_to = reply;
@@ -794,6 +817,9 @@ chatFileInput.addEventListener("change", async () => {
     if (reply && activeReplyTo === reply) clearReplyTo();
   } catch (error) {
     showVoiceFeedback(error.message || "文件发送失败", true);
+  } finally {
+    fileButton.disabled = false;
+    fileButton.textContent = "📎 文件";
   }
 });
 
@@ -1028,11 +1054,11 @@ function updateChannelUI() {
     : inGroup
       ? `发消息到群 ${activeGroup}… (支持 Markdown / 粘贴图片)`
       : "输入消息… (支持 Markdown / 代码块 / 粘贴图片 / /help 指令)";
-  voiceButton.hidden = inDm;
   stickerButton.disabled = !composerEnabled;
   stickerButton.title = "选择表情包";
-  voiceButton.disabled = !composerEnabled || voiceBusy || inDm;
-  voiceButton.title = "录制语音";
+  voiceButton.disabled = !composerEnabled || voiceBusy;
+  voiceButton.title = navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== "undefined"
+    ? "录制语音" : "选择语音文件";
   chatView.classList.toggle("dm-mode", inDm);
   closeStickerPanel();
 
@@ -1048,7 +1074,7 @@ function updateChannelUI() {
 
 function switchChannel(group = null) {
   if (group && !joinedGroupNames.has(group)) return;
-  if (group !== activeGroup && recordingSession) cancelVoiceRecording();
+  if ((group !== activeGroup || activeDm) && recordingSession) cancelVoiceRecording();
   activeDm = null;
   activeGroup = group;
   groupManageDialog.close();
@@ -1088,6 +1114,9 @@ function switchDm(target) {
   if (!messageNodesByChannel.has(channelKey)) messageNodesByChannel.set(channelKey, []);
   updateChannelUI();
   renderCurrentChannel();
+  if (socket?.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ type: "dm_history", peer: target }));
+  }
   messageInput.focus();
 }
 
@@ -1423,7 +1452,7 @@ function setComposerEnabled(enabled) {
   groupNameInput.disabled = !enabled;
   joinGroupButton.disabled = !enabled;
   createGroupButton.disabled = !enabled;
-  voiceButton.disabled = !enabled || voiceBusy || Boolean(activeDm);
+  voiceButton.disabled = !enabled || voiceBusy;
   if (imageButton) imageButton.disabled = !enabled;
   fileButton.disabled = !enabled;
 
@@ -1564,6 +1593,8 @@ function processPayload(payload) {
     return;
   }
   if (payload.type === "login_success") {
+    mediaNodePort = payload.port;
+    mediaNodeId = payload.node_id || "";
     groupAccount = payload.group_account === true;
     assistantServerAvailable = payload.assistant_tools === true;
     if (payload.token) {
@@ -1591,6 +1622,8 @@ function processPayload(payload) {
   }
 
   if (payload.type === "register_success") {
+    mediaNodePort = payload.port;
+    mediaNodeId = payload.node_id || "";
     groupAccount = payload.group_account === true;
     assistantServerAvailable = payload.assistant_tools === true;
     setLoginLoading(false);
@@ -1652,7 +1685,9 @@ function processPayload(payload) {
         if (msg && msg.from) {
           const chKey = `dm:${msg.from}`;
           if (!messageNodesByChannel.has(chKey)) messageNodesByChannel.set(chKey, []);
-          if (msg.type === "file" || msg.type === "image") {
+          if (msg.type === "voice") {
+            appendVoiceMessage({ ...msg, ts: Number(msg.ts), dm: msg.from });
+          } else if (msg.type === "file" || msg.type === "image") {
             appendImageMessage({ ...msg, ts: Number(msg.ts), dm: msg.from });
           } else if (msg.type === "dm") {
             appendChatMessage({ ...msg, ts: Number(msg.ts), dm: msg.from });
@@ -1665,6 +1700,22 @@ function processPayload(payload) {
       playReceiveSound();
       appendSystemMessage(`📬 您有 ${payload.total} 条未读离线留言`);
     }
+    return;
+  }
+
+  if (payload.type === "dm_history") {
+    const peer = typeof payload.peer === "string" ? payload.peer : "";
+    if (!hasJoined || !peer || !Array.isArray(payload.messages)) return;
+    const ids = new Set((messageNodesByChannel.get("dm:" + peer) || []).map(node => node.dataset.messageId));
+    for (const message of payload.messages) {
+      if (!message || ids.has(message.msg_id)) continue;
+      const entry = { ...message, ts: Number(message.ts), dm: peer, history: true };
+      if (message.type === "voice") appendVoiceMessage(entry);
+      else if (message.type === "image" || message.type === "file") appendImageMessage(entry);
+      else if (message.type === "dm") appendChatMessage(entry);
+      if (message.msg_id) ids.add(message.msg_id);
+    }
+    if (activeDm === peer) renderCurrentChannel();
     return;
   }
 
@@ -1876,14 +1927,25 @@ function processPayload(payload) {
 
   if (payload.type === "voice") {
     if (!hasJoined || typeof payload.url !== "string" || !payload.url) return;
+    const dm = payload.to ? (payload.from === nickname ? payload.to : payload.from) : null;
     appendVoiceMessage({
       from: typeof payload.from === "string" ? payload.from : "匿名用户",
       url: payload.url,
       ts: Number(payload.ts),
       group: payload.group || null,
+      dm,
       msg_id: payload.msg_id,
     });
-    if (payload.from !== nickname) playReceiveSound();
+    if (payload.from !== nickname) {
+      playReceiveSound();
+      if (dm && activeDm !== dm) {
+        unreadDmCounts.set(dm, (unreadDmCounts.get(dm) || 0) + 1);
+        renderOnlineUsers(personalContacts);
+      }
+      if (dm && activeDm === dm && socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "mark_read", from: dm }));
+      }
+    }
     return;
   }
 
@@ -2136,11 +2198,13 @@ function appendImageMessage({ from, url, ts, name = null, size = 0, msg_id = nul
   enqueueMessageNode(row, channelKey);
 }
 
-function appendVoiceMessage({ from, url, ts, group = null, msg_id = null, history = false }) {
+function appendVoiceMessage({ from, url, ts, group = null, dm = null, msg_id = null, history = false }) {
   const effectiveId = msg_id || `${ts}_${from}`;
+  const channelKey = dm ? "dm:" + dm : group ? "group:" + group : "global";
+  if (messageNodesByChannel.get(channelKey)?.some(node => node.dataset.messageId === effectiveId)) return;
   const row = document.createElement("article");
   const mine = from === nickname;
-  row.className = `message-row voice-message${mine ? " mine" : ""}${group ? " group-message" : ""}`;
+  row.className = `message-row voice-message${mine ? " mine" : ""}${group ? " group-message" : ""}${dm ? " dm-message" : ""}`;
   row.dataset.messageId = effectiveId;
   row.id = `msg-${effectiveId}`;
 
@@ -2163,8 +2227,35 @@ function appendVoiceMessage({ from, url, ts, group = null, msg_id = null, histor
   const audio = document.createElement("audio");
   audio.controls = true;
   audio.preload = "none";
-  audio.src = url;
   audio.setAttribute("aria-label", `${author.textContent}发送的语音消息`);
+  if (dm && /^\/api\/voice\/[a-f0-9]{32}$/.test(url)) {
+    const play = document.createElement("button");
+    play.className = "voice-button";
+    play.type = "button";
+    play.textContent = "▶ 播放语音";
+    audio.hidden = true;
+    play.addEventListener("click", async () => {
+      play.disabled = true;
+      try {
+        const response = await fetch(mediaRoute(url), {
+          headers: { Authorization: "Bearer " + sessionToken },
+          cache: "no-store",
+        });
+        if (!response.ok) throw new Error("无法读取语音");
+        audio.src = URL.createObjectURL(await response.blob());
+        play.hidden = true;
+        audio.hidden = false;
+        await audio.play().catch(() => {});
+      } catch {
+        showVoiceFeedback("语音加载失败，请稍后再试", true);
+      } finally {
+        play.disabled = false;
+      }
+    });
+    bubble.append(play);
+  } else {
+    audio.src = url;
+  }
 
   const duration = document.createElement("span");
   duration.className = "voice-duration";
@@ -2195,7 +2286,6 @@ function appendVoiceMessage({ from, url, ts, group = null, msg_id = null, histor
   badgesContainer.id = `reactions-${effectiveId}`;
 
   row.append(meta, bubble, badgesContainer);
-  const channelKey = group ? `group:${group}` : "global";
   if (history) {
     const nodes = messageNodesByChannel.get(channelKey) || [];
     nodes.unshift(row);
@@ -2476,7 +2566,7 @@ function showVoiceFeedback(message, isError = false) {
 
 function setVoiceBusy(busy, label = "🎤 语音") {
   voiceBusy = busy;
-  voiceButton.disabled = !composerEnabled || busy || Boolean(activeDm);
+  voiceButton.disabled = !composerEnabled || busy;
   voiceButton.textContent = label;
 }
 
@@ -2509,9 +2599,10 @@ function explainMicrophoneError(error) {
 }
 
 async function startVoiceRecording() {
-  if (voiceBusy || !composerEnabled || recordingSession || activeDm) return;
+  if (voiceBusy || !composerEnabled || recordingSession) return;
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-    showVoiceFeedback("当前浏览器不支持录音功能", true);
+    showVoiceFeedback("当前网页可选择音频文件，网页内录音需使用 HTTPS 或本机地址");
+    voiceFileInput.click();
     return;
   }
 
@@ -2525,6 +2616,7 @@ async function startVoiceRecording() {
   const requestId = ++voiceRequestId;
   const channel = getChannelKey();
   const group = activeGroup;
+  const to = activeDm;
   const connection = socket;
 
   let stream;
@@ -2559,6 +2651,7 @@ async function startVoiceRecording() {
     stream,
     channel,
     group,
+    to,
     connection,
     chunks: [],
     mimeType: recorder.mimeType || mimeType,
@@ -2643,7 +2736,6 @@ async function finishVoiceRecording(session) {
     return;
   }
 
-  const contentType = session.mimeType.split(";", 1)[0];
   const audioBlob = new Blob(session.chunks, { type: session.mimeType });
   if (!audioBlob.size) {
     setVoiceButtonIdle();
@@ -2651,17 +2743,32 @@ async function finishVoiceRecording(session) {
     return;
   }
 
+  await sendVoiceAudio(audioBlob, session, session.mimeType.split(";", 1)[0]);
+}
+
+async function sendVoiceAudio(audioBlob, session, contentType) {
+  if (audioBlob.size > 5 * 1024 * 1024) {
+    setVoiceButtonIdle();
+    showVoiceFeedback("语音文件不能超过 5 MiB", true);
+    return;
+  }
   setVoiceBusy(true, "正在上传…");
   try {
-    const response = await fetch("/api/upload/voice", {
-      method: "POST",
-      headers: { "Content-Type": contentType },
-      body: audioBlob,
-    });
-    if (!response.ok) throw new Error(`upload failed: ${response.status}`);
-
-    const result = await response.json();
-    if (typeof result.url !== "string" || !result.url) throw new Error("missing voice url");
+    const payload = { type: "voice_send" };
+    if (session.to) {
+      payload.file_id = await uploadAttachment(audioBlob, { kind: "voice", to: session.to }, contentType);
+      payload.to = session.to;
+    } else {
+      const response = await fetch("/api/upload/voice", {
+        method: "POST",
+        headers: { "Content-Type": contentType },
+        body: audioBlob,
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || !result?.url) throw new Error(result?.error || "音频文件上传失败");
+      payload.url = result.url;
+      if (session.group) payload.group = session.group;
+    }
     if (!hasJoined || socket?.readyState !== WebSocket.OPEN) {
       showVoiceFeedback("连接已断开，语音未发送，请重新录制", true);
       return;
@@ -2671,13 +2778,11 @@ async function finishVoiceRecording(session) {
       showVoiceFeedback("对话已切换，语音未发送，请重新录制", true);
       return;
     }
-    const payload = { type: "voice_send", url: result.url };
-    if (session.group) payload.group = session.group;
     socket.send(JSON.stringify(payload));
     showVoiceFeedback("语音已发送");
     playSendSound();
-  } catch {
-    showVoiceFeedback("语音上传失败，未发送，请稍后重试", true);
+  } catch (error) {
+    showVoiceFeedback(error.message || "语音上传失败，请稍后重试", true);
   } finally {
     setVoiceButtonIdle();
   }
@@ -2951,6 +3056,16 @@ voiceButton.addEventListener("click", () => {
   } else {
     void startVoiceRecording();
   }
+});
+
+voiceFileInput.addEventListener("change", () => {
+  const file = voiceFileInput.files[0];
+  voiceFileInput.value = "";
+  if (!file?.size || !hasJoined || voiceBusy) return;
+  const extension = file.name.split(".").pop().toLowerCase();
+  const formats = { wav: "audio/wav", ogg: "audio/ogg", webm: "audio/webm", mp3: "audio/mpeg", m4a: "audio/mp4" };
+  const contentType = formats[extension] || file.type;
+  void sendVoiceAudio(file, { channel: getChannelKey(), to: activeDm, group: activeGroup, connection: socket }, contentType);
 });
 
 retryButton.addEventListener("click", () => {

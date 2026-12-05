@@ -297,6 +297,19 @@ static void test_storage_search_and_recall() {
     auto r3 = sm.search_messages("Antigravity");
     CHECK(r3.empty());
 
+    // A voice attachment in a DM must survive a read acknowledgement without becoming public.
+    const auto public_count = sm.get_recent_messages(100, "global").size();
+    const json private_voice{{"type", "voice"}, {"from", "Alice"}, {"to", "Bob"},
+                             {"url", "/api/voice/123"}, {"ts", now_ms()}, {"msg_id", "voice_dm"}};
+    CHECK(sm.save_message(private_voice, 0));
+    CHECK(sm.get_recent_messages(100, "global").size() == public_count);
+    CHECK(sm.get_unread_dms("Bob").size() == 1);
+    CHECK(sm.dm_history("Alice", "Bob", 50).size() == 1);
+    CHECK(sm.dm_history("Carol", "Alice", 50).empty());
+    CHECK(sm.mark_dms_read("Bob", "Alice"));
+    CHECK(sm.get_unread_dms("Bob").empty());
+    CHECK(sm.dm_history("Bob", "Alice", 50).size() == 1);
+
     // 模拟 Outbox 写入阶段故障：业务消息必须随事务一起回滚。
     const std::size_t before_rollback = sm.message_count();
     sqlite3* raw_db = nullptr;

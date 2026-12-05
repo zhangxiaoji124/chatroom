@@ -102,6 +102,7 @@ public:
     std::map<std::string, int> get_unread_counts(const std::string& to_user);
     // 获取指定用户的所有未读私聊详情
     std::vector<json> get_unread_dms(const std::string& to_user);
+    std::vector<json> dm_history(const std::string& user, const std::string& peer, std::size_t limit);
     // 将 from_user 发送给 to_user 的私聊标记为已读
     bool mark_dms_read(const std::string& to_user, const std::string& from_user);
 
