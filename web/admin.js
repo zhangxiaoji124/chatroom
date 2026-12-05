@@ -23,6 +23,7 @@ const messageCount = document.querySelector("#message-count");
 const adminMessages = document.querySelector("#admin-messages");
 const clusterModeBadge = document.querySelector("#cluster-mode-badge");
 const clusterNodesBody = document.querySelector("#cluster-nodes-body");
+const nodeSwitchSelect = document.querySelector("#node-switch-select");
 
 const broadcastForm = document.querySelector("#broadcast-form");
 const broadcastInput = document.querySelector("#broadcast-input");
@@ -31,7 +32,10 @@ const broadcastFeedback = document.querySelector("#broadcast-feedback");
 const exportJsonBtn = document.querySelector("#export-json-btn");
 const exportCsvBtn = document.querySelector("#export-csv-btn");
 const adminTokenDialog = document.querySelector("#admin-token-dialog");
+const adminTokenForm = document.querySelector("#admin-token-form");
 const adminTokenInput = document.querySelector("#admin-token-input");
+const adminTokenError = document.querySelector("#admin-token-error");
+const adminTokenSubmit = document.querySelector("#admin-token-submit");
 const adminSignOut = document.querySelector("#admin-sign-out");
 const accountFeedback = document.querySelector("#account-action-feedback");
 const resetDialog = document.querySelector("#admin-reset-dialog");
@@ -66,33 +70,62 @@ try {
   adminToken = sessionStorage.getItem("chatroom_admin_token") || "";
 } catch {}
 
-async function requestAdminToken() {
+async function requestAdminToken(message = "") {
   if (adminToken) return adminToken;
   if (!adminTokenPrompt) {
     adminTokenPrompt = new Promise((resolve) => {
       adminTokenDialog.returnValue = "";
       adminTokenInput.value = "";
+      adminTokenError.textContent = message;
+      adminTokenError.hidden = !message;
       adminTokenDialog.addEventListener("close", () => {
         const submitted = adminTokenDialog.returnValue === "submit";
-        const value = submitted ? adminTokenInput.value.trim() : "";
         adminTokenInput.value = "";
-        resolve(value);
+        resolve(submitted ? adminToken : "");
       }, { once: true });
       adminTokenDialog.showModal();
-    }).then((value) => {
-      if (value) {
-        adminToken = value;
-        try {
-          sessionStorage.setItem("chatroom_admin_token", value);
-        } catch {}
-      }
-      return value;
     }).finally(() => {
       adminTokenPrompt = null;
     });
   }
   return adminTokenPrompt;
 }
+
+adminTokenForm.addEventListener("submit", async (event) => {
+  if (event.submitter?.value === "cancel") return;
+  event.preventDefault();
+  if (adminTokenSubmit.disabled) return;
+  const password = adminTokenInput.value.trim();
+  if (!password) {
+    adminTokenError.textContent = "请输入管理员密码";
+    adminTokenError.hidden = false;
+    adminTokenInput.focus();
+    return;
+  }
+
+  const prompt = adminTokenPrompt;
+  adminTokenSubmit.disabled = true;
+  adminTokenError.hidden = true;
+  try {
+    const response = await sendJsonRequest("/api/admin/stats", {}, password);
+    if (!response.ok) throw await responseError(response);
+    if (!adminTokenDialog.open || adminTokenPrompt !== prompt) return;
+    adminToken = password;
+    try { sessionStorage.setItem("chatroom_admin_token", password); } catch {}
+    adminTokenDialog.close("submit");
+  } catch (error) {
+    if (!adminTokenDialog.open || adminTokenPrompt !== prompt) return;
+    adminTokenError.textContent = error.name === "AbortError"
+      ? "连接后台超时，请重试"
+      : error instanceof TypeError
+        ? "无法连接后台，请确认节点仍在运行"
+        : error.message;
+    adminTokenError.hidden = false;
+    adminTokenInput.select();
+  } finally {
+    adminTokenSubmit.disabled = false;
+  }
+});
 
 function formatClock(date) {
   return date.toLocaleTimeString("zh-CN", {
@@ -168,51 +201,47 @@ function showErrors(errors) {
   errorBanner.hidden = false;
 }
 
+async function sendJsonRequest(url, options, password) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    return await fetch(url, {
+      ...options,
+      headers: {
+        Accept: "application/json",
+        ...(password ? { "X-Admin-Username": "admin", "X-Admin-Token": password } : {}),
+        ...(options.headers || {}),
+      },
+      cache: "no-store",
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function responseError(response) {
+  let message = `HTTP ${response.status}`;
+  try {
+    const body = await response.json();
+    if (typeof body.error === "string") message = body.error;
+  } catch {}
+  return new Error(message);
+}
+
 async function fetchJson(url, options = {}) {
-  const isAdminRequest = url.startsWith("/api/admin/") ||
+  const needsAdmin = url.startsWith("/api/admin/") ||
     url === "/api/users" || url === "/api/cluster/nodes";
-  const send = async () => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    try {
-      return await fetch(url, {
-        ...options,
-        headers: {
-          Accept: "application/json",
-          ...(adminToken && isAdminRequest
-            ? { "X-Admin-Username": "admin", "X-Admin-Token": adminToken }
-            : {}),
-          ...(options.headers || {}),
-        },
-        cache: "no-store",
-        signal: controller.signal,
-      });
-    } finally {
-      clearTimeout(timer);
-    }
-  };
   const previousToken = adminToken;
-  let response = await send();
-  if (response.status === 401 && isAdminRequest) {
-    if (adminToken === previousToken) {
-      adminToken = "";
-      try {
-        sessionStorage.removeItem("chatroom_admin_token");
-      } catch {}
-    }
-    if (await requestAdminToken()) response = await send();
+  let response = await sendJsonRequest(url, options, needsAdmin ? previousToken : "");
+  if (response.status === 401 && needsAdmin) {
+    if (adminToken === previousToken) clearAdminLogin();
+    const token = await requestAdminToken(previousToken ? "保存的管理员密码已失效，请重新输入。" : "");
+    if (!token) throw new Error("请先登录管理员账号");
+    response = await sendJsonRequest(url, options, token);
+    if (response.status === 401 && adminToken === token) clearAdminLogin();
   }
-  if (!response.ok) {
-    if (response.status === 401 && isAdminRequest && adminToken) {
-      clearAdminLogin();
-    }
-    let errText = `HTTP ${response.status}`;
-    try {
-      const errJson = await response.json();
-      if (errJson.error) errText = errJson.error;
-    } catch {}
-    throw new Error(errText);
-  }
+  if (!response.ok) throw await responseError(response);
   return await response.json();
 }
 
@@ -378,9 +407,12 @@ function renderAccounts(accounts) {
 }
 
 function renderClusterNodes(clusterData) {
-  if (!clusterNodesBody) return;
   if (!clusterData || !Array.isArray(clusterData.nodes)) {
-    clusterNodesBody.innerHTML = '<tr class="placeholder-row"><td colspan="6">获取集群拓扑失败</td></tr>';
+    clusterModeBadge.className = "count-pill";
+    clusterModeBadge.textContent = "拓扑未加载";
+    clusterNodesBody.innerHTML = '<tr class="placeholder-row"><td colspan="7">获取集群拓扑失败</td></tr>';
+    nodeSwitchSelect.replaceChildren(new Option("节点列表不可用", ""));
+    nodeSwitchSelect.disabled = true;
     return;
   }
 
@@ -400,13 +432,29 @@ function renderClusterNodes(clusterData) {
 
   const currentPort = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
   const fragment = document.createDocumentFragment();
+  const options = [];
   for (const node of nodes) {
     const row = document.createElement("tr");
-    const isSelf = node.node_id === selfId || String(node.port) === currentPort;
+    const isSelf = node.node_id === selfId;
+    let nodeUrl;
+    try {
+      const url = new URL(node.base_url);
+      if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password) nodeUrl = url;
+    } catch {}
+    const isLocal = ["127.0.0.1", "localhost", "[::1]"].includes(nodeUrl?.hostname);
+    const isCurrent = isLocal && String(node.port) === currentPort;
 
     const idCell = document.createElement("td");
     idCell.className = "user-name";
-    idCell.innerHTML = `<strong>${node.node_id || "--"}</strong>${isSelf ? ' <span class="self-tag">(当前节点)</span>' : ""}`;
+    const nodeName = document.createElement("strong");
+    nodeName.textContent = node.node_id || "--";
+    idCell.append(nodeName);
+    if (isSelf) {
+      const selfTag = document.createElement("span");
+      selfTag.className = "self-tag";
+      selfTag.textContent = "当前节点";
+      idCell.append(selfTag);
+    }
 
     const urlCell = document.createElement("td");
     urlCell.textContent = node.base_url || `${node.host}:${node.port}`;
@@ -432,29 +480,37 @@ function renderClusterNodes(clusterData) {
     const group = document.createElement("div");
     group.className = "action-btn-group";
 
-    const chatLink = document.createElement("a");
-    chatLink.className = "action-btn reset-btn";
-    chatLink.href = `${node.base_url}/index.html`;
-    chatLink.target = "_blank";
-    chatLink.textContent = "💬 登录聊天";
-    chatLink.title = `在新标签页打开节点 ${node.node_id} 的客户端`;
+    if (isAlive && nodeUrl) {
+      const chatLink = document.createElement("a");
+      chatLink.className = "action-btn reset-btn";
+      chatLink.href = new URL("/index.html", nodeUrl);
+      chatLink.target = "_blank";
+      chatLink.rel = "noopener";
+      chatLink.textContent = "💬 登录聊天";
+      chatLink.title = `在新标签页打开节点 ${node.node_id} 的客户端`;
+      group.append(chatLink);
+    }
 
-    if (String(node.port) === currentPort) {
+    if (isCurrent) {
       const activeTag = document.createElement("span");
       activeTag.className = "status-badge";
       activeTag.style.cssText = "background:rgba(16,185,129,0.15);color:#059669;font-size:0.75rem;padding:3px 8px;font-weight:600;";
       activeTag.textContent = "✅ 当前后台";
-      group.append(chatLink, activeTag);
-    } else {
-      const switchBtn = document.createElement("button");
+      group.append(activeTag);
+    } else if (isLocal && isAlive) {
+      const adminUrl = new URL("/admin.html", nodeUrl).href;
+      options.push(new Option(`${node.node_id} (${node.port})`, adminUrl));
+      const switchBtn = document.createElement("a");
       switchBtn.className = "action-btn";
-      switchBtn.type = "button";
+      switchBtn.href = adminUrl;
       switchBtn.textContent = "⚙️ 切至此后台";
       switchBtn.title = `直接跳转管理节点 ${node.node_id}`;
-      switchBtn.onclick = () => {
-        window.location.href = `${node.base_url}/admin.html`;
-      };
-      group.append(chatLink, switchBtn);
+      group.append(switchBtn);
+    } else if (isAlive) {
+      const localTag = document.createElement("span");
+      localTag.className = "status-badge";
+      localTag.textContent = "请在该节点本机打开后台";
+      group.append(localTag);
     }
 
     actionCell.append(group);
@@ -463,6 +519,11 @@ function renderClusterNodes(clusterData) {
   }
 
   clusterNodesBody.replaceChildren(fragment);
+  const switchLabel = options.length
+    ? `当前后台 (${currentPort}) · 切换节点`
+    : `当前后台 (${currentPort}) · 无可切换节点`;
+  nodeSwitchSelect.replaceChildren(new Option(switchLabel, ""), ...options);
+  nodeSwitchSelect.disabled = options.length === 0;
 }
 
 function resetPassword(username) {
@@ -649,37 +710,39 @@ async function refreshData() {
       fetchJson("/api/cluster/nodes"),
     ]);
     adminSignOut.hidden = statsResult.status !== "fulfilled";
-    const errors = [];
+    const errors = new Set();
+    const reportFailure = (result, message) => {
+      errors.add(result.status === "rejected" ? result.reason.message : message);
+    };
 
     if (statsResult.status === "fulfilled" && statsResult.value && Array.isArray(statsResult.value.users)) {
       stats = statsResult.value;
       renderStats();
     } else {
-      errors.push("用户与统计数据刷新失败");
+      reportFailure(statsResult, "用户与统计数据刷新失败");
     }
 
     if (messagesResult.status === "fulfilled" && Array.isArray(messagesResult.value)) {
       loadedMessages = messagesResult.value;
       renderMessages();
     } else {
-      errors.push("消息数据刷新失败");
+      reportFailure(messagesResult, "消息数据刷新失败");
     }
 
     if (accountsResult.status === "fulfilled" && Array.isArray(accountsResult.value)) {
       renderAccounts(accountsResult.value);
     } else {
-      errors.push("注册账号数据刷新失败");
+      reportFailure(accountsResult, "注册账号数据刷新失败");
     }
 
-    if (clusterResult.status === "fulfilled" && clusterResult.value) {
-      renderClusterNodes(clusterResult.value);
-    }
+    renderClusterNodes(clusterResult.status === "fulfilled" ? clusterResult.value : null);
+    if (clusterResult.status === "rejected") reportFailure(clusterResult, "集群拓扑刷新失败");
 
     completedRefreshes += 1;
     refreshCount.textContent = String(completedRefreshes);
     lastRefresh.textContent = formatClock(new Date());
-    showErrors(errors);
-    setRefreshState(errors.length ? "部分更新失败" : "数据已更新", errors.length ? "error" : "success");
+    showErrors([...errors]);
+    setRefreshState(errors.size ? "部分更新失败" : "数据已更新", errors.size ? "error" : "success");
   } catch {
     showErrors(["数据刷新时发生异常，请稍后重试"]);
     setRefreshState("刷新失败", "error");
@@ -794,22 +857,9 @@ clearFilter.addEventListener("click", () => {
   nicknameFilter.focus();
 });
 
-// 顶部节点切换下拉框
-const nodeSwitchSelect = document.querySelector("#node-switch-select");
-if (nodeSwitchSelect) {
-  const curPort = window.location.port || (window.location.protocol === "https:" ? "443" : "80");
-  for (const opt of nodeSwitchSelect.options) {
-    if (opt.value && opt.value.includes(`:${curPort}/`)) {
-      opt.selected = true;
-      break;
-    }
-  }
-  nodeSwitchSelect.addEventListener("change", (e) => {
-    if (e.target.value) {
-      window.location.href = e.target.value;
-    }
-  });
-}
+nodeSwitchSelect.addEventListener("change", () => {
+  if (nodeSwitchSelect.value) location.assign(nodeSwitchSelect.value);
+});
 
 // 快捷打开网关客户端
 const openGatewayBtn = document.querySelector("#open-gateway-btn");

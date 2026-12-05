@@ -100,6 +100,7 @@ let desktopNotificationEnabled = localStorage.getItem("chatroom_notify") === "en
 let deferredInstallPrompt = null;
 
 const MAX_RETRIES = 5;
+const CONNECTION_TIMEOUT_MS = 10_000;
 const STATUS_INTERVAL_MS = 10_000;
 const HISTORY_LIMIT = 50;
 const MAX_TEXTAREA_HEIGHT = 132;
@@ -121,6 +122,8 @@ let hasJoined = false;
 let intentionalClose = false;
 let retryCount = 0;
 let reconnectTimer = null;
+let connectionTimer = null;
+let connectionBannerTimer = null;
 let statusTimer = null;
 let historyLoading = false;
 let historyLoaded = false;
@@ -981,6 +984,8 @@ function showChatView() {
 function showLoginView(errorMessage = "") {
   resetAssistant();
   stopStatusPolling();
+  clearTimeout(reconnectTimer);
+  hideConnectionBanner();
   hasJoined = false;
   activeDm = null;
   for (const key of messageNodesByChannel.keys()) {
@@ -1470,19 +1475,36 @@ function updateSendButtonState() {
 }
 
 function hideConnectionBanner() {
+  clearTimeout(connectionBannerTimer);
   connectionBanner.hidden = true;
-  connectionBanner.classList.remove("error");
   retryButton.hidden = true;
   connectionDot.classList.remove("offline");
 }
 
-function showConnectionBanner(message, isError = false, allowRetry = false) {
+function showConnectionBanner(message, state = "waiting", allowRetry = false) {
+  clearTimeout(connectionBannerTimer);
   connectionMessage.textContent = message;
   connectionBanner.hidden = false;
-  connectionBanner.classList.toggle("error", isError);
-  connectionBanner.querySelector(".banner-spinner").hidden = isError;
+  connectionBanner.classList.toggle("error", state === "error");
+  connectionBanner.classList.toggle("restored", state === "restored");
+  connectionBanner.querySelector(".banner-spinner").hidden = state !== "waiting";
   retryButton.hidden = !allowRetry;
-  connectionDot.classList.add("offline");
+  connectionDot.classList.toggle("offline", state !== "restored");
+}
+
+function completeConnection() {
+  clearTimeout(connectionTimer);
+  const restored = hasJoined;
+  loginPending = false;
+  hasJoined = true;
+  retryCount = 0;
+  setLoginLoading(false);
+  if (restored) {
+    showConnectionBanner("连接已恢复，可以继续聊天", "restored");
+    connectionBannerTimer = setTimeout(hideConnectionBanner, 3000);
+  } else {
+    hideConnectionBanner();
+  }
 }
 
 function isCurrentSocket(event) {
@@ -1495,6 +1517,7 @@ function isCurrentSocket(event) {
 
 function connect(isReconnect = false) {
   clearTimeout(reconnectTimer);
+  clearTimeout(connectionTimer);
   intentionalClose = false;
   loginPending = true;
 
@@ -1502,13 +1525,21 @@ function connect(isReconnect = false) {
     setLoginLoading(true);
     setLoginError("");
   } else {
-    showConnectionBanner("连接已断开，正在重新连接…");
+    showConnectionBanner("正在重新连接聊天室…");
     setComposerEnabled(false);
+  }
+
+  if (!navigator.onLine) {
+    handleConnectionLoss("网络已断开");
+    return;
   }
 
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${protocol}//${location.host}/ws`);
   socket = ws;
+  connectionTimer = setTimeout(() => {
+    if (ws === socket && loginPending) handleConnectionLoss("连接超时");
+  }, CONNECTION_TIMEOUT_MS);
 
   ws.addEventListener("open", (event) => {
     if (!isCurrentSocket(event)) return;
@@ -1524,9 +1555,6 @@ function connect(isReconnect = false) {
   });
 
   ws.addEventListener("message", handleMessage);
-  ws.addEventListener("error", (event) => {
-    if (!isCurrentSocket(event)) return;
-  });
   ws.addEventListener("close", handleClose);
 }
 
@@ -1608,14 +1636,10 @@ function processPayload(payload) {
     if (payload.node_id) {
       updateClusterNodeBadge(payload.node_id, payload.port);
     }
-    loginPending = false;
-    hasJoined = true;
-    retryCount = 0;
-    setLoginLoading(false);
+    completeConnection();
     historyLoading = !historyLoaded;
     showChatView();
     if (groupAccount) requestGroup("list");
-    hideConnectionBanner();
     startStatusPolling();
     if (historyLoading) void loadHistory();
     return;
@@ -1626,7 +1650,6 @@ function processPayload(payload) {
     mediaNodeId = payload.node_id || "";
     groupAccount = payload.group_account === true;
     assistantServerAvailable = payload.assistant_tools === true;
-    setLoginLoading(false);
     if (payload.token) {
       sessionToken = payload.token;
       localStorage.setItem("chatroom_token", sessionToken);
@@ -1635,12 +1658,9 @@ function processPayload(payload) {
       nickname = payload.username;
       localStorage.setItem("chatroom_nickname", nickname);
     }
-    loginPending = false;
-    hasJoined = true;
-    retryCount = 0;
+    completeConnection();
     showChatView();
     if (groupAccount) requestGroup("list");
-    hideConnectionBanner();
     startStatusPolling();
     appendSystemMessage(`🎉 欢迎新注册用户 ${nickname}！`);
     if (!historyLoaded) void loadHistory();
@@ -1730,12 +1750,22 @@ function processPayload(payload) {
   if (payload.type === "error") {
     const errorMsg = typeof payload.msg === "string" ? payload.msg : "系统提示错误";
     if (loginPending) {
-      setLoginLoading(false);
-      setLoginError(errorMsg);
+      if (hasJoined && (errorMsg === "该账号当前已在线" || errorMsg.startsWith("该账号已在其他集群节点登录"))) {
+        handleConnectionLoss(errorMsg);
+        return;
+      }
       if (errorMsg.includes("凭据") || errorMsg.includes("过期") || errorMsg.includes("密码")) {
+        if (sessionToken && (hasJoined || currentAuthMode === "token")) {
+          setAuthMode(sessionToken.startsWith("account_") ? "login" : "guest");
+          nicknameInput.value = nickname;
+          if (passwordInput) passwordInput.value = "";
+        }
         localStorage.removeItem("chatroom_token");
         sessionToken = "";
       }
+      intentionalClose = true;
+      socket?.close();
+      showLoginView(errorMsg);
       return;
     }
     appendSystemMessage(`⚠️ ${errorMsg}`);
@@ -1750,16 +1780,16 @@ function processPayload(payload) {
 
   if (payload.type === "system") {
     const message = typeof payload.msg === "string" ? payload.msg : "系统通知";
+    if (message.startsWith("📢 [系统公告] ")) {
+      appendSystemMessage(message, false, null, "global");
+      return;
+    }
     const isOwnLogin = loginPending && message === `${nickname} 上线了`;
 
     if (isOwnLogin) {
-      loginPending = false;
-      hasJoined = true;
-      retryCount = 0;
-      setLoginLoading(false);
+      completeConnection();
       historyLoading = !historyLoaded;
       showChatView();
-      hideConnectionBanner();
       startStatusPolling();
       if (historyLoading) void loadHistory();
     }
@@ -1948,53 +1978,58 @@ function processPayload(payload) {
     }
     return;
   }
-
-  if (payload.type === "error") {
-    const message = typeof payload.msg === "string" ? payload.msg : "服务器拒绝了本次操作";
-
-    if (loginPending) {
-      intentionalClose = true;
-      socket?.close();
-      showLoginView(message);
-    } else {
-      appendSystemMessage(message, true);
-    }
-  }
 }
 
 function handleClose(event) {
   if (!isCurrentSocket(event)) return;
+  const reason = event.code === 1000 ? "服务器已关闭连接" : "与服务器的连接意外中断";
+  handleConnectionLoss(reason);
+}
+
+function handleConnectionLoss(reason) {
+  clearTimeout(connectionTimer);
+  const disconnectedSocket = socket;
   socket = null;
-  interruptAssistant();
+  disconnectedSocket?.close();
 
   if (intentionalClose) {
     intentionalClose = false;
     return;
   }
 
+  loginPending = false;
   if (!hasJoined) {
-    loginPending = false;
     setLoginLoading(false);
-    setLoginError("无法连接聊天室，请确认服务器已启动后重试");
+    setLoginError(navigator.onLine
+      ? `${reason}，请确认服务器可用后重试`
+      : "网络已断开，请恢复网络后重试");
     return;
   }
 
+  interruptAssistant();
   stopStatusPolling();
-  resetGroupsAfterDisconnect();
-  scheduleReconnect();
+  onlineCount.textContent = "连接中断";
+  if (composerEnabled) resetGroupsAfterDisconnect();
+  scheduleReconnect(reason);
 }
 
-function scheduleReconnect() {
+function scheduleReconnect(reason) {
+  clearTimeout(reconnectTimer);
   setComposerEnabled(false);
 
+  if (!navigator.onLine) {
+    showConnectionBanner("网络已断开，恢复后将自动重连", "error");
+    return;
+  }
+
   if (retryCount >= MAX_RETRIES) {
-    showConnectionBanner("重连失败，请检查网络后手动重试", true, true);
+    showConnectionBanner(`${reason}。自动重连失败，请检查网络或服务器后重试`, "error", true);
     return;
   }
 
   const delay = Math.min(1000 * 2 ** retryCount, 16_000);
   retryCount += 1;
-  showConnectionBanner(`连接已断开，${Math.round(delay / 1000)} 秒后重连…`);
+  showConnectionBanner(`${reason}，${Math.round(delay / 1000)} 秒后重连…`);
   reconnectTimer = setTimeout(() => connect(true), delay);
 }
 
@@ -2303,7 +2338,7 @@ function formatDuration(seconds) {
   return `${String(minutes).padStart(2, "0")}:${String(remainingSeconds).padStart(2, "0")}`;
 }
 
-function appendSystemMessage(message, isError = false, onClick = null) {
+function appendSystemMessage(message, isError = false, onClick = null, channelKey = getChannelKey()) {
   if (chatView.hidden) return;
 
   const item = document.createElement("div");
@@ -2315,7 +2350,7 @@ function appendSystemMessage(message, isError = false, onClick = null) {
   }
   content.textContent = message;
   item.append(content);
-  enqueueMessageNode(item);
+  enqueueMessageNode(item, channelKey);
 }
 
 function enqueueMessageNode(node, channelKey = getChannelKey()) {
@@ -2498,7 +2533,8 @@ function requestContacts(action, value = "", id = 0, reason = "") {
 }
 
 async function fetchStatus() {
-  if (!hasJoined) return;
+  const connection = socket;
+  if (!hasJoined || connection?.readyState !== WebSocket.OPEN || loginPending) return;
 
   try {
     const response = await fetch("/api/status", {
@@ -2509,10 +2545,11 @@ async function fetchStatus() {
     if (!response.ok) throw new Error("status request failed");
 
     const status = await response.json();
+    if (socket !== connection) return;
     const count = Number(status.online_count);
     onlineCount.textContent = Number.isFinite(count) ? `${count} 人在线` : "已连接";
   } catch {
-    onlineCount.textContent = socket?.readyState === WebSocket.OPEN ? "已连接" : "连接中断";
+    if (socket === connection) onlineCount.textContent = "已连接";
   }
 }
 
@@ -3069,6 +3106,16 @@ voiceFileInput.addEventListener("change", () => {
 });
 
 retryButton.addEventListener("click", () => {
+  retryCount = 0;
+  connect(true);
+});
+
+window.addEventListener("offline", () => {
+  if (intentionalClose) return;
+  if (hasJoined || loginPending) handleConnectionLoss("网络已断开");
+});
+window.addEventListener("online", () => {
+  if (!hasJoined || socket) return;
   retryCount = 0;
   connect(true);
 });

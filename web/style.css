@@ -523,6 +523,7 @@ textarea::placeholder { color: var(--text-faint); }
 }
 
 .connection-banner.error { color: var(--danger-text); background: var(--danger-soft); }
+.connection-banner.restored { color: var(--success-text); background: var(--success-soft); }
 
 .connection-banner button {
   padding: 4px 9px;

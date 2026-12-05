@@ -23,12 +23,8 @@
         <div class="header-status">
           <time id="current-time">--:--:--</time>
           <label for="node-switch-select" class="sr-only">切换后台节点</label>
-          <select id="node-switch-select" class="interval-select node-select" title="直接切换后台管理节点">
-            <option value="">🌐 切换后台节点...</option>
-            <option value="http://127.0.0.1:8000/admin.html">网关入口 (8000)</option>
-            <option value="http://127.0.0.1:8080/admin.html">节点 1 (8080)</option>
-            <option value="http://127.0.0.1:8081/admin.html">节点 2 (8081)</option>
-            <option value="http://127.0.0.1:8082/admin.html">节点 3 (8082)</option>
+          <select id="node-switch-select" class="interval-select node-select" title="切换到本机在线节点的管理后台" disabled>
+            <option value="">正在检测本机节点…</option>
           </select>
           <span class="header-divider" aria-hidden="true"></span>
           <label for="refresh-interval-select" class="sr-only">自动刷新频率</label>
@@ -94,7 +90,7 @@
             <button id="open-dual-test-btn" class="quick-nav-btn" type="button" title="一键同时打开 8080 与 8081 两个客户端进行多节点互通测试">
               👥 双节点对比测试
             </button>
-            <span id="cluster-mode-badge" class="count-pill">单机独立模式</span>
+            <span id="cluster-mode-badge" class="count-pill">正在检测</span>
           </div>
         </div>
         <div class="table-wrap">
@@ -238,15 +234,16 @@
     <p id="account-action-feedback" role="status" class="account-action-feedback" hidden></p>
 
     <dialog id="admin-token-dialog" class="admin-dialog" aria-labelledby="admin-token-title">
-      <form method="dialog">
+      <form id="admin-token-form" method="dialog">
         <h2 id="admin-token-title">管理员登录</h2>
         <p>账号 <strong>admin</strong></p>
         <label for="admin-token-input">管理员密码</label>
-        <input id="admin-token-input" type="password" autocomplete="current-password" required autofocus />
+        <input id="admin-token-input" type="password" autocomplete="current-password" aria-describedby="admin-token-error" required autofocus />
         <p>默认密码见服务器的 <code>data/admin_password.txt</code>。</p>
+        <p id="admin-token-error" class="admin-dialog-error" role="alert" hidden></p>
         <div class="admin-dialog-actions">
           <button class="action-btn" value="cancel" formnovalidate>取消</button>
-          <button class="action-btn reset-btn" value="submit">登录</button>
+          <button id="admin-token-submit" class="action-btn reset-btn" value="submit">登录</button>
         </div>
       </form>
     </dialog>
@@ -286,6 +283,6 @@
       </form>
     </dialog>
 
-    <script src="admin.js?v=2.4" defer></script>
+    <script src="admin.js?v=2.6" defer></script>
   </body>
 </html>
