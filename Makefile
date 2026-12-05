@@ -10,6 +10,7 @@ DEPFLAGS := -MMD -MP
 
 ifeq ($(OS),Windows_NT)
   EXE := .exe
+  CPPFLAGS += -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00
   PLATFORM_LIBS := -lws2_32 -lbcrypt -lpthread
   WINDOWS_TARGETS := $(APPTGT) $(ADMINTGT)
 else
