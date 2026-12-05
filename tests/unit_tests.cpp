@@ -199,7 +199,7 @@ static void test_storage_search_and_recall() {
     std::filesystem::remove(db_file, ec);
     StorageManager sm(db_file);
     CHECK(sm.init());
-    CHECK(sm.schema_version() == 7);
+    CHECK(sm.schema_version() == 8);
     UserAccount disposable{
         .username = "DeleteMe",
         .password_hash = "hash",

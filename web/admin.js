@@ -30,6 +30,26 @@ const broadcastButton = document.querySelector("#broadcast-button");
 const broadcastFeedback = document.querySelector("#broadcast-feedback");
 const exportJsonBtn = document.querySelector("#export-json-btn");
 const exportCsvBtn = document.querySelector("#export-csv-btn");
+const adminTokenDialog = document.querySelector("#admin-token-dialog");
+const adminTokenInput = document.querySelector("#admin-token-input");
+const adminSignOut = document.querySelector("#admin-sign-out");
+const accountFeedback = document.querySelector("#account-action-feedback");
+const resetDialog = document.querySelector("#admin-reset-dialog");
+const resetForm = document.querySelector("#admin-reset-form");
+const resetAccount = document.querySelector("#admin-reset-account");
+const resetInput = document.querySelector("#admin-new-password");
+const resetError = document.querySelector("#admin-reset-error");
+const resetSubmit = document.querySelector("#admin-reset-submit");
+const resetCancel = document.querySelector("#admin-reset-cancel");
+const muteDialog = document.querySelector("#admin-mute-dialog");
+const muteForm = document.querySelector("#admin-mute-form");
+const muteTitle = document.querySelector("#admin-mute-title");
+const muteAccount = document.querySelector("#admin-mute-account");
+const muteDuration = document.querySelector("#admin-mute-duration");
+const muteDurationField = document.querySelector("#admin-mute-duration-field");
+const muteError = document.querySelector("#admin-mute-error");
+const muteSubmit = document.querySelector("#admin-mute-submit");
+const muteCancel = document.querySelector("#admin-mute-cancel");
 
 let refreshIntervalMs = 30 * 60 * 1000;
 let stats = null;
@@ -49,8 +69,17 @@ try {
 async function requestAdminToken() {
   if (adminToken) return adminToken;
   if (!adminTokenPrompt) {
-    adminTokenPrompt = Promise.resolve().then(() => {
-      const value = window.prompt("请输入 CHATROOM_ADMIN_TOKEN 管理员令牌")?.trim() || "";
+    adminTokenPrompt = new Promise((resolve) => {
+      adminTokenDialog.returnValue = "";
+      adminTokenInput.value = "";
+      adminTokenDialog.addEventListener("close", () => {
+        const submitted = adminTokenDialog.returnValue === "submit";
+        const value = submitted ? adminTokenInput.value.trim() : "";
+        adminTokenInput.value = "";
+        resolve(value);
+      }, { once: true });
+      adminTokenDialog.showModal();
+    }).then((value) => {
       if (value) {
         adminToken = value;
         try {
@@ -140,41 +169,63 @@ function showErrors(errors) {
 }
 
 async function fetchJson(url, options = {}) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  try {
-    const isAdminRequest = url.startsWith("/api/admin/");
-    const send = () => fetch(url, {
+  const isAdminRequest = url.startsWith("/api/admin/") ||
+    url === "/api/users" || url === "/api/cluster/nodes";
+  const send = async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      return await fetch(url, {
         ...options,
         headers: {
           Accept: "application/json",
-          ...(adminToken && isAdminRequest ? { "X-Admin-Token": adminToken } : {}),
+          ...(adminToken && isAdminRequest
+            ? { "X-Admin-Username": "admin", "X-Admin-Token": adminToken }
+            : {}),
           ...(options.headers || {}),
         },
         cache: "no-store",
         signal: controller.signal,
       });
-    let response = await send();
-    if (response.status === 401 && isAdminRequest) {
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const previousToken = adminToken;
+  let response = await send();
+  if (response.status === 401 && isAdminRequest) {
+    if (adminToken === previousToken) {
       adminToken = "";
       try {
         sessionStorage.removeItem("chatroom_admin_token");
       } catch {}
-      if (await requestAdminToken()) response = await send();
     }
-    if (!response.ok) {
-      let errText = `HTTP ${response.status}`;
-      try {
-        const errJson = await response.json();
-        if (errJson.error) errText = errJson.error;
-      } catch {}
-      throw new Error(errText);
-    }
-    return await response.json();
-  } finally {
-    clearTimeout(timer);
+    if (await requestAdminToken()) response = await send();
   }
+  if (!response.ok) {
+    if (response.status === 401 && isAdminRequest && adminToken) {
+      clearAdminLogin();
+    }
+    let errText = `HTTP ${response.status}`;
+    try {
+      const errJson = await response.json();
+      if (errJson.error) errText = errJson.error;
+    } catch {}
+    throw new Error(errText);
+  }
+  return await response.json();
 }
+
+function clearAdminLogin() {
+  adminToken = "";
+  adminSignOut.hidden = true;
+  try { sessionStorage.removeItem("chatroom_admin_token"); } catch {}
+}
+
+adminSignOut.addEventListener("click", () => {
+  clearAdminLogin();
+  location.replace("/index.html");
+});
 
 function renderStats() {
   onlineStat.textContent = String(stats?.users?.length ?? "--");
@@ -218,13 +269,16 @@ function renderUsers(users) {
       status.append(badge);
 
       if (user?.online === true) {
+        const actionGroup = document.createElement("div");
+        actionGroup.className = "action-btn-group";
         const kickBtn = document.createElement("button");
         kickBtn.className = "kick-btn";
         kickBtn.type = "button";
         kickBtn.textContent = "移出";
         kickBtn.title = `将 ${nick} 移出聊天室`;
         kickBtn.addEventListener("click", () => kickUser(nick));
-        action.append(kickBtn);
+        actionGroup.append(makeMuteButton(nick, user.muted_until), kickBtn);
+        action.append(actionGroup);
       } else {
         action.textContent = "--";
       }
@@ -309,7 +363,7 @@ function renderAccounts(accounts) {
       delBtn.title = `注销 ${username} 的账号`;
       delBtn.addEventListener("click", () => deleteUser(username));
 
-      actionGroup.append(resetBtn, delBtn);
+      actionGroup.append(resetBtn, makeMuteButton(username, acc.muted_until), delBtn);
       action.append(actionGroup);
 
       row.append(name, created, lastLogin, status, recoveryKeyCell, action);
@@ -411,21 +465,104 @@ function renderClusterNodes(clusterData) {
   clusterNodesBody.replaceChildren(fragment);
 }
 
-async function resetPassword(username) {
-  const newPass = prompt(`请输入用户 "${username}" 的新登录密码：`, "123456");
-  if (!newPass || !newPass.trim()) return;
+function resetPassword(username) {
+  accountFeedback.hidden = true;
+  resetForm.reset();
+  resetError.hidden = true;
+  resetAccount.textContent = username;
+  resetDialog.showModal();
+}
+
+resetCancel.addEventListener("click", () => resetDialog.close());
+resetDialog.addEventListener("cancel", (event) => {
+  if (resetSubmit.disabled) event.preventDefault();
+});
+resetDialog.addEventListener("close", () => resetForm.reset());
+resetForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (resetSubmit.disabled) return;
+  const username = resetAccount.textContent;
+  const newPass = resetInput.value.trim();
+  resetError.hidden = true;
+  if (newPass.length < 8) {
+    resetError.textContent = "新密码至少需要 8 位";
+    resetError.hidden = false;
+    return;
+  }
+  resetSubmit.disabled = true;
+  resetCancel.disabled = true;
   try {
     await fetchJson("/api/admin/reset_password", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, new_password: newPass.trim() }),
+      body: JSON.stringify({ username, new_password: newPass }),
     });
-    alert(`✓ 用户 "${username}" 密码重置成功！新密码为：${newPass.trim()}`);
+    resetDialog.close();
+    showAccountFeedback("已重置 " + username + " 的密码");
     void refreshData();
   } catch (err) {
-    alert(`重置密码失败: ${err.message}`);
+    resetError.textContent = err.message;
+    resetError.hidden = false;
+  } finally {
+    resetSubmit.disabled = false;
+    resetCancel.disabled = false;
   }
+});
+
+function showAccountFeedback(message) {
+  accountFeedback.textContent = message;
+  accountFeedback.hidden = false;
 }
+
+function makeMuteButton(nickname, mutedUntil) {
+  const muted = Number(mutedUntil) > Date.now();
+  const button = document.createElement("button");
+  button.className = "action-btn reset-btn";
+  button.type = "button";
+  button.textContent = muted ? "解除禁言" : "禁言";
+  button.title = muted ? "禁言到期时间 " + formatDateTime(mutedUntil) : "设置 " + nickname + " 的禁言时长";
+  button.addEventListener("click", () => {
+    accountFeedback.hidden = true;
+    muteForm.reset();
+    muteAccount.textContent = nickname;
+    muteTitle.textContent = muted ? "解除禁言" : "设置禁言";
+    muteDurationField.hidden = muted;
+    muteSubmit.textContent = muted ? "确认解除" : "确认禁言";
+    muteError.hidden = true;
+    muteDialog.showModal();
+  });
+  return button;
+}
+
+muteCancel.addEventListener("click", () => muteDialog.close());
+muteDialog.addEventListener("cancel", (event) => {
+  if (muteSubmit.disabled) event.preventDefault();
+});
+muteForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (muteSubmit.disabled) return;
+  const nickname = muteAccount.textContent;
+  const minutes = muteDurationField.hidden ? 0 : Number(muteDuration.value);
+  muteError.hidden = true;
+  muteSubmit.disabled = true;
+  muteCancel.disabled = true;
+  try {
+    await fetchJson("/api/admin/mute", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ nickname, minutes }),
+    });
+    muteDialog.close();
+    showAccountFeedback(minutes ? nickname + " 已禁言 " + minutes + " 分钟" : "已解除 " + nickname + " 的禁言");
+    void refreshData();
+  } catch (err) {
+    muteError.textContent = err.message;
+    muteError.hidden = false;
+  } finally {
+    muteSubmit.disabled = false;
+    muteCancel.disabled = false;
+  }
+});
 
 async function deleteUser(username) {
   if (!confirm(`⚠️ 确定要彻底注销并删除账号 "${username}" 吗？此操作无法撤销。`)) return;
@@ -511,6 +648,7 @@ async function refreshData() {
       fetchJson("/api/users"),
       fetchJson("/api/cluster/nodes"),
     ]);
+    adminSignOut.hidden = statsResult.status !== "fulfilled";
     const errors = [];
 
     if (statsResult.status === "fulfilled" && statsResult.value && Array.isArray(statsResult.value.users)) {

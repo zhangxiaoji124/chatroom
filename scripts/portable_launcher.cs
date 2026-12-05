@@ -144,7 +144,29 @@ internal static class PortableLauncher
 
     private static void OpenAddress(Uri address)
     {
-        Process.Start(new ProcessStartInfo(address.AbsoluteUri) { UseShellExecute = true });
+        var browser = new[]
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        }
+        .Where(path => !string.IsNullOrEmpty(path))
+        .SelectMany(path => new[]
+        {
+            Path.Combine(path, "Microsoft", "Edge", "Application", "msedge.exe"),
+            Path.Combine(path, "Google", "Chrome", "Application", "chrome.exe"),
+        })
+        .FirstOrDefault(File.Exists);
+        if (browser == null)
+            throw new InvalidOperationException("请先安装 Microsoft Edge 或 Google Chrome，以打开聊天室窗口。");
+
+        var profile = Path.Combine(InstallRoot(), "desktop_profile");
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = browser,
+            Arguments = "--app=" + address.AbsoluteUri + " --no-first-run --window-size=1200,820 --user-data-dir=\"" + profile + "\"",
+            UseShellExecute = false,
+        });
     }
 
     private static string LocalAddresses()

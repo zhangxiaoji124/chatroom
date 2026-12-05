@@ -1,12 +1,12 @@
 // Service Worker for Chatroom PWA
-const CACHE_NAME = "chatroom-v2.9";
+const CACHE_NAME = "chatroom-v2.12";
 const ASSETS_TO_CACHE = [
   "/",
   "/index.html",
-  "/style.css?v=2.9",
-  "/assistant.css?v=2.9",
-  "/app.js?v=2.9",
-  "/assistant.js?v=2.9",
+  "/style.css?v=2.10",
+  "/assistant.css?v=2.10",
+  "/app.js?v=2.12",
+  "/assistant.js?v=2.10",
   "/manifest.json",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
@@ -40,6 +40,9 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
   const url = new URL(event.request.url);
+  if (url.pathname.startsWith("/admin") || url.pathname.startsWith("/icons/admin-")) {
+    return;
+  }
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/ws") || url.pathname.startsWith("/data/")) {
     return;
   }

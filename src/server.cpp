@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -79,6 +80,59 @@ constexpr std::size_t kMaxAdminMessageLimit = 10000;
 constexpr std::size_t kMaxHistoryMessageLimit = 1000;
 constexpr std::size_t kMaxVoiceUploadBytes = 5U * 1024U * 1024U;
 constexpr std::size_t kMaxImageUploadBytes = 10U * 1024U * 1024U;
+constexpr std::size_t kMaxFileBytes = 2U * 1024U * 1024U;
+const std::filesystem::path kFileDirectory{"data/files"};
+constexpr std::string_view kFileUrlPrefix = "/api/files/";
+
+int hex_digit(char value) {
+    if (value >= '0' && value <= '9') return value - '0';
+    if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+    return -1;
+}
+
+std::string make_file_id() {
+    std::random_device random;
+    std::ostringstream id;
+    id << std::hex << std::setfill('0');
+    for (int i = 0; i < 4; ++i) id << std::setw(8) << static_cast<uint32_t>(random());
+    return id.str();
+}
+
+bool valid_file_id(std::string_view id) {
+    return id.size() == 32 && std::all_of(id.begin(), id.end(), [](char ch) { return hex_digit(ch) >= 0; });
+}
+
+bool save_file_bytes(const std::string& id, std::string_view hex) {
+    if (!valid_file_id(id) || hex.empty() || hex.size() % 2 || hex.size() > kMaxFileBytes * 2) return false;
+    std::string bytes;
+    bytes.reserve(hex.size() / 2);
+    for (std::size_t i = 0; i < hex.size(); i += 2) {
+        const auto high = hex_digit(hex[i]);
+        const auto low = hex_digit(hex[i + 1]);
+        if (high < 0 || low < 0) return false;
+        bytes.push_back(static_cast<char>(high * 16 + low));
+    }
+    std::error_code error;
+    std::filesystem::create_directories(kFileDirectory, error);
+    if (error) return false;
+    const auto destination = kFileDirectory / id;
+    const auto temporary = kFileDirectory / (id + "." + make_file_id() + ".tmp");
+    std::ofstream output(temporary, std::ios::binary);
+    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    output.close();
+    if (output) {
+        std::filesystem::rename(temporary, destination, error);
+        if (!error) return true;
+        std::ifstream existing(destination, std::ios::binary);
+        if (existing && std::filesystem::file_size(destination, error) == bytes.size()) {
+            const std::string saved((std::istreambuf_iterator<char>(existing)), {});
+            std::filesystem::remove(temporary, error);
+            return saved == bytes;
+        }
+    }
+    std::filesystem::remove(temporary, error);
+    return false;
+}
 constexpr std::string_view kVoiceUrlPrefix = "/data/audio/";
 constexpr std::string_view kImageUrlPrefix = "/data/images/";
 constexpr std::string_view kAiUnavailableMessage =
@@ -86,6 +140,8 @@ constexpr std::string_view kAiUnavailableMessage =
 constexpr std::string_view kAiSystemPrompt =
     "你是简洁友好的中文客服助手，回答控制在150字内。";
 const std::filesystem::path kDefaultDeepSeekApiKeyPath{"data/deepseek_api_key.txt"};
+const std::filesystem::path kAdminPasswordPath{"data/admin_password.txt"};
+constexpr std::string_view kAdminUsername = "admin";
 
 std::atomic_uint64_t voice_file_sequence{0};
 std::atomic_uint64_t image_file_sequence{0};
@@ -100,6 +156,45 @@ std::string environment_value(const char* name) {
 std::filesystem::path deepseek_api_key_path() {
     const std::string configured = environment_value("DEEPSEEK_API_KEY_FILE");
     return configured.empty() ? kDefaultDeepSeekApiKeyPath : std::filesystem::path{configured};
+}
+
+std::string read_admin_password() {
+    std::ifstream input(kAdminPasswordPath);
+    std::string password;
+    if (!std::getline(input, password)) return {};
+    return trim_ascii_whitespace(password);
+}
+
+std::string load_admin_password() {
+    const auto configured = environment_value("CHATROOM_ADMIN_TOKEN");
+    if (!configured.empty()) return configured;
+    if (const auto saved = read_admin_password(); !saved.empty()) return saved;
+
+    // Publish a complete file without replacing a credential created by another node.
+    const auto staging = kAdminPasswordPath.parent_path() / (".admin-" + make_file_id());
+    const auto temporary = staging / kAdminPasswordPath.filename();
+    std::error_code error;
+    if (!std::filesystem::create_directory(staging, error)) return {};
+#ifndef _WIN32
+    std::filesystem::permissions(staging, std::filesystem::perms::owner_all, error);
+#endif
+    if (!error) {
+        std::ofstream output(temporary);
+        if (output) {
+#ifndef _WIN32
+            std::filesystem::permissions(temporary,
+                std::filesystem::perms::owner_read | std::filesystem::perms::owner_write, error);
+#endif
+            if (!error) {
+                output << make_file_id() << make_file_id() << '\n';
+                output.close();
+                if (output) std::filesystem::create_hard_link(temporary, kAdminPasswordPath, error);
+            }
+        }
+    }
+    std::filesystem::remove(temporary, error);
+    std::filesystem::remove(staging, error);
+    return read_admin_password();
 }
 
 bool constant_time_equal(std::string_view lhs, std::string_view rhs) {
@@ -122,29 +217,69 @@ bool is_local_request(const httplib::Request& req) {
     return forwarded.empty() || is_loopback_address(forwarded);
 }
 
+bool is_loopback_authority(std::string_view authority) {
+    const auto port = authority.find(':', authority.starts_with('[') ? authority.find(']') : 0);
+    const auto host = authority.substr(0, port);
+    return host == "localhost" || host == "127.0.0.1" || host == "[::1]";
+}
+
+bool is_local_admin_origin(const httplib::Request& req) {
+    if (!req.has_header("Origin")) return true;
+    const auto origin = req.get_header_value("Origin");
+    for (const std::string_view scheme : {"http://", "https://"}) {
+        if (origin.starts_with(scheme)) {
+            return is_loopback_authority(std::string_view{origin}.substr(scheme.size()));
+        }
+    }
+    return false;
+}
+
+bool require_local_admin_access(const httplib::Request& req, httplib::Response& res) {
+    res.set_header("Cache-Control", "no-store");
+    const auto forwarded_host = req.get_header_value("X-Forwarded-Host");
+    if (is_local_request(req) && is_loopback_authority(req.get_header_value("Host")) &&
+        (forwarded_host.empty() || is_loopback_authority(forwarded_host)) &&
+        is_local_admin_origin(req)) {
+        return true;
+    }
+    res.status = httplib::StatusCode::Forbidden_403;
+    res.set_content(chat::json{{"error", "管理后台仅限服务器本机通过回环地址访问"}}.dump(),
+                    "application/json");
+    return false;
+}
+
 bool require_admin_access(const httplib::Request& req, httplib::Response& res,
                           std::string_view expected_token) {
+    if (!require_local_admin_access(req, res)) return false;
     if (expected_token.empty()) {
-        if (is_local_request(req)) return true;
-        res.status = httplib::StatusCode::Forbidden_403;
-        res.set_content(chat::json{{"error", "管理员接口未配置；请设置 CHATROOM_ADMIN_TOKEN"}}.dump(),
+        res.status = httplib::StatusCode::ServiceUnavailable_503;
+        res.set_content(chat::json{{"error", "管理员密码未能初始化，请检查服务端数据目录"}}.dump(),
                         "application/json");
         return false;
     }
 
+    // Token-only local tools use the single administrator identity implicitly.
+    const auto username = req.get_header_value("X-Admin-Username");
     std::string provided = req.get_header_value("X-Admin-Token");
     if (provided.empty()) {
         const std::string authorization = req.get_header_value("Authorization");
         constexpr std::string_view bearer = "Bearer ";
         if (authorization.starts_with(bearer)) provided = authorization.substr(bearer.size());
     }
-    if (constant_time_equal(provided, expected_token)) return true;
+    if ((username.empty() || username == kAdminUsername) &&
+        constant_time_equal(provided, expected_token)) return true;
 
     res.status = httplib::StatusCode::Unauthorized_401;
     res.set_header("WWW-Authenticate", "Bearer realm=\"chatroom-admin\"");
-    res.set_content(chat::json{{"error", "管理员令牌无效或缺失"}}.dump(),
+    res.set_content(chat::json{{"error", "管理员账号或密码错误"}}.dump(),
                     "application/json");
     return false;
+}
+
+bool frame_sends_chat_content(std::string_view type) {
+    return type == "chat" || type == "group_chat" || type == "dm" ||
+           type == "voice_send" || type == "image_send" || type == "file_send" ||
+           type == "reaction" || type == "typing";
 }
 
 bool require_cluster_access(const httplib::Request& req, httplib::Response& res,
@@ -791,6 +926,27 @@ ChatServer::ChatServer(int port, const std::string& node_id, const std::vector<s
             } else {
                 ws_.broadcast_raw(data.dump());
             }
+        } else if (type == "file") {
+            auto message = data;
+            const auto id = message.value("file_id", "");
+            const auto hex = message.value("file_bytes", "");
+            message.erase("file_bytes");
+            const auto to = message.value("to", "");
+            if (message.value("url", "") != std::string(kFileUrlPrefix) + id ||
+                !save_file_bytes(id, hex) ||
+                !storage_.save_message(message, to.empty() ? 1 : 0)) {
+                throw std::runtime_error("cannot store replicated file");
+            }
+            const auto payload = message.dump();
+            const auto group = message.value("group", "");
+            if (!group.empty()) {
+                std::lock_guard<std::mutex> lock(state.mutex);
+                broadcast_group_locked(state, ws_, group, payload);
+            } else if (!to.empty()) {
+                ws_.send_raw(to, payload);
+            } else {
+                ws_.broadcast_raw(payload);
+            }
         } else if (type == "voice" || type == "image") {
             std::string group = data.value("group", "");
             std::string to = data.value("to", "");
@@ -843,7 +999,7 @@ ChatServer::ChatServer(int port, const std::string& node_id, const std::vector<s
         server_instances.emplace(this, std::make_unique<httplib::Server>());
         auto state = std::make_unique<RuntimeState>();
         state->ai_api_key = load_deepseek_api_key(deepseek_api_key_path());
-        state->admin_token = environment_value("CHATROOM_ADMIN_TOKEN");
+        state->admin_token = load_admin_password();
         state->cluster_token = environment_value("CHATROOM_CLUSTER_TOKEN");
         state->storage = &storage_;
         runtime_states.emplace(this, std::move(state));
@@ -857,7 +1013,8 @@ ChatServer::ChatServer(int port, const std::string& node_id, const std::vector<s
                          "the chat server will continue without AI replies\n";
         }
         if (state.admin_token.empty()) {
-            std::cerr << "Warning: CHATROOM_ADMIN_TOKEN is not set; admin APIs are limited to loopback clients\n";
+            std::cerr << "Warning: admin password could not be loaded from data/admin_password.txt "
+                         "or CHATROOM_ADMIN_TOKEN; admin APIs are disabled\n";
         }
         if (state.cluster_token.empty() && cluster_.is_clustered()) {
             std::cerr << "Warning: CHATROOM_CLUSTER_TOKEN is not set; cluster event API is limited to loopback peers\n";
@@ -933,7 +1090,16 @@ void ChatServer::setup_routes() {
         throw std::runtime_error("Failed to create or mount data/images");
     }
 
-    server.set_mount_point("/", "web");
+    // Serve only registered web assets so filesystem aliases cannot expose admin files.
+    server.Get(R"(/(?:index\.html|style\.css|app\.js|assistant\.css|assistant\.js|manifest\.json|sw\.js|favicon\.ico|icons/icon-(?:32|64|192|512)\.png)?)",
+               [](const httplib::Request& req, httplib::Response& res) {
+        res.set_file_content(req.path == "/" ? "web/index.html" : "web" + req.path);
+    });
+    server.Get(R"(/(?:admin\.(?:html|css|js)|admin-manifest\.json|admin-favicon\.ico|icons/admin-icon-(?:64|192|512)\.png))",
+               [](const httplib::Request& req, httplib::Response& res) {
+        if (!require_local_admin_access(req, res)) return;
+        res.set_file_content("web" + req.path);
+    });
     server.set_file_extension_and_mimetype_mapping("webm", "audio/webm");
     server.set_file_extension_and_mimetype_mapping("ogg", "audio/ogg");
     server.set_file_extension_and_mimetype_mapping("mp3", "audio/mpeg");
@@ -956,6 +1122,15 @@ void ChatServer::setup_routes() {
     });
 
     server.set_payload_max_length(kMaxImageUploadBytes);
+
+    server.Get(R"(/api/files/([a-f0-9]{32}))", [](const httplib::Request& req, httplib::Response& res) {
+        std::ifstream input(kFileDirectory / req.matches[1].str(), std::ios::binary);
+        if (!input) { res.status = 404; return; }
+        res.set_header("Content-Disposition", "attachment");
+        res.set_header("X-Content-Type-Options", "nosniff");
+        res.set_header("Cache-Control", "private, no-store");
+        res.set_content(std::string((std::istreambuf_iterator<char>(input)), {}), "application/octet-stream");
+    });
 
     server.Post("/api/upload/image", [images_dir](const httplib::Request& req,
                                                   httplib::Response& res) {
@@ -1098,6 +1273,7 @@ void ChatServer::setup_routes() {
             online.push_back({{"nickname", user.nickname},
                               {"address", user.address},
                               {"connect_ts", user.connect_ts},
+                              {"muted_until", storage_.muted_until(user.nickname).value_or(0)},
                               {"online", true}});
         }
 
@@ -1183,6 +1359,43 @@ void ChatServer::setup_routes() {
         if (token.empty()) { res.status = 403; return; }
         if (!require_admin_access(req, res, token)) return;
         res.set_content(storage_.group_command("", "legacy", "").dump(), "application/json");
+    });
+
+    server.Post("/api/admin/mute", [this](const httplib::Request& req,
+                                          httplib::Response& res) {
+        if (!require_admin_access(req, res, runtime_for(this).admin_token)) return;
+        const auto body = json::parse(req.body, nullptr, false);
+        if (!body.is_object() || !body.contains("nickname") || !body["nickname"].is_string() ||
+            !body.contains("minutes") || !body["minutes"].is_number_integer()) {
+            res.status = httplib::StatusCode::BadRequest_400;
+            res.set_content(json{{"error", "需要用户名和禁言分钟数"}}.dump(), "application/json");
+            return;
+        }
+        const auto nickname = body["nickname"].get<std::string>();
+        const auto duration = body["minutes"];
+        if (nickname.empty() || duration < 0 || duration > 1440) {
+            res.status = httplib::StatusCode::BadRequest_400;
+            res.set_content(json{{"error", "禁言时长须为 0 至 1440 分钟，0 表示解除禁言"}}.dump(), "application/json");
+            return;
+        }
+        if (!users_.has_account(nickname) && !users_.is_online(nickname) &&
+            storage_.muted_until(nickname).value_or(0) <= now_ms()) {
+            res.status = httplib::StatusCode::NotFound_404;
+            res.set_content(json{{"error", "找不到该账号或在线用户"}}.dump(), "application/json");
+            return;
+        }
+
+        const int64_t minutes = duration.get<int64_t>();
+        const int64_t until = minutes > 0 ? now_ms() + minutes * 60'000 : 0;
+        if (!storage_.set_mute(nickname, until)) {
+            res.status = httplib::StatusCode::InternalServerError_500;
+            res.set_content(json{{"error", "禁言状态保存失败"}}.dump(), "application/json");
+            return;
+        }
+        ws_.send_raw(nickname, json{{"type", "system"},
+                                   {"msg", minutes > 0 ? "你已被管理员禁言 " + std::to_string(minutes) + " 分钟"
+                                                       : "管理员已解除你的禁言"}}.dump());
+        res.set_content(json{{"status", "ok"}, {"muted_until", until}}.dump(), "application/json");
     });
 
     server.Post("/api/admin/groups/recover", [this](const httplib::Request& req,
@@ -1278,8 +1491,9 @@ void ChatServer::setup_routes() {
         res.set_content(body.dump(), "application/json");
     });
 
-    server.Get("/api/users", [this](const httplib::Request&,
+    server.Get("/api/users", [this](const httplib::Request& req,
                                     httplib::Response& res) {
+        if (!require_admin_access(req, res, runtime_for(this).admin_token)) return;
         auto accounts = users_.all_accounts();
         auto cluster_users = users_.cluster_online_users();
         std::unordered_set<std::string> online_set;
@@ -1294,7 +1508,8 @@ void ChatServer::setup_routes() {
                 {"username", acc.username},
                 {"online", online},
                 {"created_at", acc.created_at},
-                {"last_login", acc.last_login}
+                {"last_login", acc.last_login},
+                {"muted_until", storage_.muted_until(acc.username).value_or(0)}
             });
         }
         res.set_content(arr.dump(), "application/json");
@@ -1436,7 +1651,8 @@ void ChatServer::setup_routes() {
         }
     });
 
-    server.Get("/api/cluster/nodes", [this](const httplib::Request&, httplib::Response& res) {
+    server.Get("/api/cluster/nodes", [this](const httplib::Request& req, httplib::Response& res) {
+        if (!require_admin_access(req, res, runtime_for(this).admin_token)) return;
         auto nodes = cluster_.get_all_nodes(users_.online_count());
         json arr = json::array();
         for (const auto& n : nodes) {
@@ -1772,6 +1988,21 @@ void ChatServer::setup_routes() {
                     }
 
                     const std::string type = type_it->get<std::string>();
+                    if (!nickname.empty() && frame_sends_chat_content(type)) {
+                        const auto until = storage_.muted_until(nickname);
+                        const auto now = now_ms();
+                        if (!until) {
+                            send_error("当前无法核验发言权限，请稍后重试");
+                            continue;
+                        }
+                        if (*until > now) {
+                            if (type != "typing") {
+                                const auto minutes = (*until - now + 59'999) / 60'000;
+                                send_error("你已被禁言，剩余约 " + std::to_string(minutes) + " 分钟");
+                            }
+                            continue;
+                        }
+                    }
                     if (type == "register") {
                         const auto username_it = frame.find("username");
                         const auto password_it = frame.find("password");
@@ -2194,7 +2425,7 @@ void ChatServer::setup_routes() {
                                 ws_.send_raw(mentioned_user, mention_payload);
                             }
                         }
-                    } else if (type == "image_send") {
+                    } else if (type == "image_send" || type == "file_send") {
                         if (nickname.empty()) {
                             send_error("请先登录");
                             continue;
@@ -2205,17 +2436,53 @@ void ChatServer::setup_routes() {
                             continue;
                         }
 
+                        const bool file = type == "file_send";
+                        const std::string kind = file ? "file" : "image";
                         const auto url_it = frame.find("url");
-                        if (url_it == frame.end() || !url_it->is_string() ||
-                            !is_valid_image_url(url_it->get_ref<const std::string&>())) {
+                        if (!file && (url_it == frame.end() || !url_it->is_string() ||
+                            !is_valid_image_url(url_it->get_ref<const std::string&>()))) {
                             send_error("无效的图片 URL");
                             continue;
                         }
 
-                        json message{{"type", "image"},
+                        json message{{"type", kind},
                                      {"from", nickname},
-                                     {"url", url_it->get<std::string>()},
                                      {"ts", now_ms()}};
+                        std::string file_id;
+                        std::string_view hex;
+                        if (file) {
+                            const auto name = frame.value("name", "");
+                            const auto body = frame.find("bytes");
+                            if (name.empty() || name.size() > 1024 ||
+                                body == frame.end() || !body->is_string()) {
+                                send_error("无效的文件");
+                                continue;
+                            }
+                            hex = body->get_ref<const std::string&>();
+                            if (hex.empty() || hex.size() > kMaxFileBytes * 2 || hex.size() % 2) {
+                                send_error("文件须在 1 字节至 2 MiB 之间");
+                                continue;
+                            }
+                            file_id = make_file_id();
+                            message["file_id"] = file_id;
+                            message["name"] = name;
+                            message["size"] = hex.size() / 2;
+                            message["url"] = std::string(kFileUrlPrefix) + file_id;
+                        } else {
+                            message["url"] = *url_it;
+                        }
+                        const auto persist = [&](int is_read, bool* inserted) {
+                            if (!file) return cluster_.persist_message_and_broadcast(kind, message, is_read, inserted);
+                            if (!save_file_bytes(file_id, hex)) return false;
+                            auto wire = message;
+                            wire["file_bytes"] = hex;
+                            const bool saved = cluster_.persist_message_and_broadcast(kind, message, is_read, inserted, &wire);
+                            if (!saved || !*inserted) {
+                                std::error_code error;
+                                std::filesystem::remove(kFileDirectory / file_id, error);
+                            }
+                            return saved;
+                        };
                         if (frame.contains("msg_id") && frame["msg_id"].is_string()) {
                             message["msg_id"] = frame["msg_id"].get<std::string>();
                         } else {
@@ -2242,9 +2509,8 @@ void ChatServer::setup_routes() {
                             }
                             message["group"] = group_name;
                             bool inserted = false;
-                            if (!cluster_.persist_message_and_broadcast("image", message, 1,
-                                                                        &inserted)) {
-                                send_error("图片消息持久化失败");
+                            if (!persist(1, &inserted)) {
+                                send_error("附件保存失败");
                                 continue;
                             }
                             if (!inserted) continue;
@@ -2270,9 +2536,8 @@ void ChatServer::setup_routes() {
                             }
                             message["to"] = target;
                             bool inserted = false;
-                            if (!cluster_.persist_message_and_broadcast("image", message, 0,
-                                                                        &inserted)) {
-                                send_error("图片消息持久化失败");
+                            if (!persist(0, &inserted)) {
+                                send_error("附件保存失败");
                                 continue;
                             }
                             if (!inserted) continue;
@@ -2282,9 +2547,8 @@ void ChatServer::setup_routes() {
                             ws_.send_raw(nickname, message.dump());
                         } else {
                             bool inserted = false;
-                            if (!cluster_.persist_message_and_broadcast("image", message, 1,
-                                                                        &inserted)) {
-                                send_error("图片消息持久化失败");
+                            if (!persist(1, &inserted)) {
+                                send_error("附件保存失败");
                                 continue;
                             }
                             if (!inserted) continue;

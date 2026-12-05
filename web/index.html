@@ -9,8 +9,8 @@
     <link rel="manifest" href="manifest.json" />
     <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
     <link rel="apple-touch-icon" href="icons/icon-192.png" />
-    <link rel="stylesheet" href="style.css?v=2.9" />
-    <link rel="stylesheet" href="assistant.css?v=2.9" />
+    <link rel="stylesheet" href="style.css?v=2.10" />
+    <link rel="stylesheet" href="assistant.css?v=2.10" />
   </head>
   <body>
     <main class="app-shell">
@@ -130,7 +130,6 @@
                 <button id="theme-toggle" class="theme-toggle" type="button" aria-label="切换到暗黑主题" title="切换到暗黑主题">
                   <span aria-hidden="true">🌙</span><span>切换主题</span>
                 </button>
-                <a class="admin-link" href="admin.html" title="打开消息管理后台">管理后台</a>
                 <button id="logout-button" class="header-btn logout-btn" type="button" title="退出当前登录">退出</button>
               </div>
             </details>
@@ -285,6 +284,8 @@
                 🖼️ 图片
               </button>
               <input id="image-file-input" type="file" accept="image/*" style="display: none;" />
+              <button id="file-button" class="image-button" type="button" title="发送文件（最多 2 MiB）">📎 文件</button>
+              <input id="chat-file-input" type="file" hidden />
               <div class="sticker-wrap">
                 <button
                   id="sticker-button"
@@ -463,7 +464,7 @@
         </div>
       </div>
     </dialog>
-    <script src="app.js?v=2.9" defer></script>
-    <script src="assistant.js?v=2.9" defer></script>
+    <script src="app.js?v=2.12" defer></script>
+    <script src="assistant.js?v=2.10" defer></script>
   </body>
 </html>

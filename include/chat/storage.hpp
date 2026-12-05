@@ -46,6 +46,8 @@ public:
     std::vector<UserAccount> get_all_users();
     std::size_t user_count();
     bool update_last_login(const std::string& username, int64_t ts);
+    bool set_mute(const std::string& nickname, int64_t until);
+    std::optional<int64_t> muted_until(const std::string& nickname) const;
 
     // ========== 消息持久化与检索 ==========
     // is_read: 0 表示未读，1 表示已读

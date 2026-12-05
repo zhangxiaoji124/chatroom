@@ -24,13 +24,14 @@ import hashlib
 import sqlite3
 import urllib.request
 import urllib.error
+from admin_auth import admin_password
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 USERS_JSON = os.path.join(ROOT, "data", "users.json")
 DB_PATH = os.path.join(ROOT, "data", "chatroom.db")
 SERVER_API = "http://127.0.0.1:8080"
-ADMIN_TOKEN = os.environ.get("CHATROOM_ADMIN_TOKEN", "").strip()
+ADMIN_TOKEN = admin_password()
 
 PBKDF2_ITERATIONS = 120_000
 
@@ -107,15 +108,19 @@ def reset_password(username, new_password):
             data=json.dumps({"username": username, "new_password": new_password}).encode("utf-8"),
             headers=headers
         )
-        with urllib.request.urlopen(req, timeout=2) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=2) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             if data.get("status") == "ok":
                 print(f"✅ 成功通过服务端 API 重置用户 [{username}] 的密码")
                 return True
-    except Exception:
+    except urllib.error.HTTPError as error:
+        print(f"重置失败，服务端返回 HTTP {error.code}")
+        return False
+    except urllib.error.URLError:
         pass
 
-    # 2. 如果服务未启动或 API 失败，直接更新 users.json 与 SQLite
+    # 2. 服务未启动时，直接更新本机 SQLite 和旧版用户文件。
     found = False
     salt = secrets.token_hex(16)
     pw_hash = hash_pw(new_password, salt)

@@ -49,6 +49,8 @@ const replyBanner = document.querySelector("#reply-banner");
 const replyToUser = document.querySelector("#reply-to-user");
 const replyToText = document.querySelector("#reply-to-text");
 const cancelReplyButton = document.querySelector("#cancel-reply-button");
+const fileButton = document.querySelector("#file-button");
+const chatFileInput = document.querySelector("#chat-file-input");
 const imageButton = document.querySelector("#image-button");
 const imageFileInput = document.querySelector("#image-file-input");
 const typingIndicator = document.querySelector("#typing-indicator");
@@ -620,7 +622,7 @@ function createReactionBar(msg_id, authorName, textSnippet) {
   });
   bar.append(replyBtn);
 
-  if (authorName === nickname || nickname === "admin") {
+  if (authorName === nickname) {
     const recallBtn = document.createElement("button");
     recallBtn.className = "reaction-quick-btn recall-btn";
     recallBtn.type = "button";
@@ -762,6 +764,38 @@ async function uploadAndSendImage(file) {
     showVoiceFeedback(`图片发送失败: ${err.message || "网络异常"}`, true);
   }
 }
+
+fileButton.addEventListener("click", () => chatFileInput.click());
+chatFileInput.addEventListener("change", async () => {
+  const file = chatFileInput.files[0];
+  chatFileInput.value = "";
+  if (!file || !hasJoined || socket?.readyState !== WebSocket.OPEN) return;
+  if (!file.size || file.size > 2 * 1024 * 1024) {
+    showVoiceFeedback("文件须在 1 字节至 2 MiB 之间", true);
+    return;
+  }
+  const connection = socket;
+  const channel = getChannelKey();
+  const group = activeGroup;
+  const to = activeDm;
+  const reply = activeReplyTo;
+  try {
+    const body = new Uint8Array(await file.arrayBuffer());
+    const digits = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
+    const bytes = Array.from(body, byte => digits[byte]).join("");
+    if (connection !== socket || connection.readyState !== WebSocket.OPEN || channel !== getChannelKey()) {
+      throw new Error("聊天已切换，请重新选择文件");
+    }
+    const payload = { type: "file_send", name: file.name, bytes, msg_id: `${Date.now()}_${nickname}` };
+    if (group) payload.group = group;
+    if (to) payload.to = to;
+    if (reply) payload.reply_to = reply;
+    connection.send(JSON.stringify(payload));
+    if (reply && activeReplyTo === reply) clearReplyTo();
+  } catch (error) {
+    showVoiceFeedback(error.message || "文件发送失败", true);
+  }
+});
 
 async function uploadChatImage(file) {
   const mimeType = getMimeTypeForImage(file);
@@ -1157,7 +1191,7 @@ function handleGroupResult(payload) {
       ids.add(message.msg_id);
       const entry = { ...message, ts: Number(message.ts), group: name, history: true };
       if (message.type === "voice") appendVoiceMessage(entry);
-      else if (message.type === "image") appendImageMessage(entry);
+      else if (message.type === "image" || message.type === "file") appendImageMessage(entry);
       else if (message.type === "group_chat") appendChatMessage(entry);
     }
     if (activeGroup === name) renderCurrentChannel();
@@ -1391,6 +1425,7 @@ function setComposerEnabled(enabled) {
   createGroupButton.disabled = !enabled;
   voiceButton.disabled = !enabled || voiceBusy || Boolean(activeDm);
   if (imageButton) imageButton.disabled = !enabled;
+  fileButton.disabled = !enabled;
 
   if (!enabled) cancelVoiceRecording();
   updateChannelUI();
@@ -1482,7 +1517,7 @@ function handleMessage(event) {
   if (
     historyLoading &&
     hasJoined &&
-    ["chat", "mention", "group_chat", "voice", "image", "dm"].includes(payload.type)
+    ["chat", "mention", "group_chat", "voice", "image", "file", "dm"].includes(payload.type)
   ) {
     pendingRealtimePayloads.push(payload);
     return;
@@ -1617,8 +1652,11 @@ function processPayload(payload) {
         if (msg && msg.from) {
           const chKey = `dm:${msg.from}`;
           if (!messageNodesByChannel.has(chKey)) messageNodesByChannel.set(chKey, []);
-          const node = createMessageElement(msg, false);
-          if (node) messageNodesByChannel.get(chKey).push(node);
+          if (msg.type === "file" || msg.type === "image") {
+            appendImageMessage({ ...msg, ts: Number(msg.ts), dm: msg.from });
+          } else if (msg.type === "dm") {
+            appendChatMessage({ ...msg, ts: Number(msg.ts), dm: msg.from });
+          }
         }
       }
     }
@@ -1706,7 +1744,7 @@ function processPayload(payload) {
     return;
   }
 
-  if (payload.type === "image") {
+  if (payload.type === "image" || payload.type === "file") {
     if (!hasJoined || typeof payload.url !== "string" || !payload.url) return;
     const from = typeof payload.from === "string" ? payload.from : "匿名用户";
     const group = payload.group || null;
@@ -1715,6 +1753,8 @@ function processPayload(payload) {
     appendImageMessage({
       from,
       url: payload.url,
+      name: payload.type === "file" ? payload.name : null,
+      size: payload.size,
       ts: Number(payload.ts),
       msg_id,
       reply_to: payload.reply_to,
@@ -1723,7 +1763,7 @@ function processPayload(payload) {
     });
     if (from !== nickname) {
       playReceiveSound();
-      sendDesktopNotification(from, "[图片]");
+      sendDesktopNotification(from, payload.type === "file" ? "[文件]" : "[图片]");
     }
     return;
   }
@@ -2008,7 +2048,7 @@ function appendChatMessage({ from, text, ts, sticker = "", group = null, dm = nu
   enqueueMessageNode(row, channelKey);
 }
 
-function appendImageMessage({ from, url, ts, msg_id = null, reply_to = null, group = null, dm = null, history = false }) {
+function appendImageMessage({ from, url, ts, name = null, size = 0, msg_id = null, reply_to = null, group = null, dm = null, history = false }) {
   const effectiveId = msg_id || `${ts}_${from}`;
   const row = document.createElement("article");
   const mine = from === nickname;
@@ -2038,16 +2078,28 @@ function appendImageMessage({ from, url, ts, msg_id = null, reply_to = null, gro
     renderQuoteBubble(reply_to, bubble);
   }
 
-  const imgWrap = document.createElement("div");
-  imgWrap.className = "message-image-wrap";
-  const img = document.createElement("img");
-  img.className = "message-image";
-  img.src = url;
-  img.alt = "图片消息";
-  img.loading = "lazy";
-  img.addEventListener("click", () => openLightbox(url));
-  imgWrap.append(img);
-  bubble.append(imgWrap);
+  if (name) {
+    if (!/^\/api\/files\/[a-f0-9]{32}$/.test(url)) return;
+    const key = dm ? `dm:${dm}` : group ? `group:${group}` : "global";
+    if (messageNodesByChannel.get(key)?.some(node => node.dataset.messageId === effectiveId)) return;
+    const download = document.createElement("a");
+    download.className = "file-download";
+    download.href = url;
+    download.download = name;
+    download.textContent = `📎 ${name} · ${size < 1024 ? size + " B" : (size / 1024).toFixed(1) + " KiB"} · 下载`;
+    bubble.append(download);
+  } else {
+    const imgWrap = document.createElement("div");
+    imgWrap.className = "message-image-wrap";
+    const img = document.createElement("img");
+    img.className = "message-image";
+    img.src = url;
+    img.alt = "图片消息";
+    img.loading = "lazy";
+    img.addEventListener("click", () => openLightbox(url));
+    imgWrap.append(img);
+    bubble.append(imgWrap);
+  }
 
   if (group) {
     const groupBadge = document.createElement("span");
@@ -2065,7 +2117,7 @@ function appendImageMessage({ from, url, ts, msg_id = null, reply_to = null, gro
 
   meta.append(author, time);
 
-  const reactionBar = createReactionBar(effectiveId, from, "[图片]");
+  const reactionBar = createReactionBar(effectiveId, from, name ? "[文件]" : "[图片]");
   row.append(reactionBar);
 
   const badgesContainer = document.createElement("div");
@@ -2249,6 +2301,10 @@ async function loadHistory() {
     if (!Array.isArray(history)) throw new Error("invalid history response");
     for (let index = history.length - 1; index >= 0; index -= 1) {
       const item = history[index];
+      if (item?.type === "file" && !item.group && !item.to) {
+        appendImageMessage({ ...item, ts: Number(item.ts), history: true });
+        continue;
+      }
       if (!item || item.type !== "chat" || item.group) continue;
       const from = typeof item.from === "string" ? item.from : "匿名用户";
       const text = typeof item.text === "string" ? item.text : "";

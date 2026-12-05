@@ -142,6 +142,9 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
         # 判断是否为 WebSocket 升级请求
         upgrade = self.headers.get("Upgrade", "").lower()
         if "websocket" in upgrade:
+            if self.command != "GET" or self.path.partition("?")[0] != "/ws":
+                self.send_error(404)
+                return
             self._proxy_websocket()
             return
 
@@ -153,10 +156,11 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
 
         req = urllib.request.Request(url, data=body, method=self.command)
         for k, v in self.headers.items():
-            if k.lower() not in ('host', 'content-length', 'connection', 'x-forwarded-for'):
+            if k.lower() not in ('host', 'content-length', 'connection', 'x-forwarded-for', 'x-forwarded-host'):
                 req.add_header(k, v)
         req.add_header('Host', f"{target.host}:{target.port}")
         req.add_header('X-Forwarded-For', self.client_address[0])
+        req.add_header('X-Forwarded-Host', self.headers.get("Host", ""))
 
         with self.gateway_state.lock:
             target.active_conns += 1
@@ -210,26 +214,43 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
         for k, v in self.headers.items():
             if k.lower() == 'host':
                 headers_lines.append(f"Host: {target.host}:{target.port}")
-            elif k.lower() != 'x-forwarded-for':
+            elif k.lower() not in ('x-forwarded-for', 'x-forwarded-host'):
                 headers_lines.append(f"{k}: {v}")
         headers_lines.append(f"X-Forwarded-For: {self.client_address[0]}")
+        headers_lines.append(f"X-Forwarded-Host: {self.headers.get('Host', '')}")
         headers_lines.append("\r\n")
         raw_headers = "\r\n".join(headers_lines).encode('utf-8')
 
         try:
             upstream_sock.sendall(raw_headers)
-        except Exception:
+            # Enter the raw pipe only after the backend has switched protocols.
+            reply = bytearray()
+            while b"\r\n\r\n" not in reply and len(reply) < 16384:
+                chunk = upstream_sock.recv(4096)
+                if not chunk:
+                    break
+                reply.extend(chunk)
+            status = reply.split(b"\r\n", 1)[0].split()
+            if b"\r\n\r\n" not in reply or len(status) < 2 or status[1] != b"101":
+                upstream_sock.close()
+                self.send_error(502, "Backend rejected the WebSocket upgrade")
+                return
+        except OSError:
             upstream_sock.close()
-            self.send_response(502)
-            self.end_headers()
+            self.send_error(502, "Backend WebSocket handshake failed")
             return
 
+        self.close_connection = True
         with self.gateway_state.lock:
             target.active_conns += 1
         # 接管 client socket，进入双向原始管道转发
         client_sock = self.connection
         try:
+            client_sock.sendall(reply)
+            upstream_sock.settimeout(None)
             pipe_sockets(client_sock, upstream_sock)
+        except OSError:
+            upstream_sock.close()
         finally:
             with self.gateway_state.lock:
                 target.active_conns = max(0, target.active_conns - 1)

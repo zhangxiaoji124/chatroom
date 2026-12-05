@@ -88,7 +88,8 @@ public:
 
     // 在同一 SQLite 事务中持久化消息与 Outbox，提交后再激活异步投递。
     bool persist_message_and_broadcast(const std::string& type, const json& data,
-                                       int is_read, bool* inserted_out = nullptr);
+                                       int is_read, bool* inserted_out = nullptr,
+                                       const json* wire_data = nullptr);
 
     // 在同一 SQLite 事务中撤回消息并写入 Outbox。
     bool recall_message_and_broadcast(const std::string& msg_id,

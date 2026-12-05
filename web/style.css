@@ -1784,6 +1784,13 @@ textarea::placeholder { color: var(--text-faint); }
   transform: translateY(-1px);
 }
 
+.file-download {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+}
+
 /* 消息内的图片气泡 */
 .message-image-wrap {
   margin-top: 4px;

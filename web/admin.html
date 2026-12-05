@@ -8,7 +8,7 @@
     <title>控制台 · Chatroom 管理后台</title>
     <link rel="manifest" href="admin-manifest.json" />
     <link rel="icon" type="image/png" sizes="192x192" href="icons/admin-icon-192.png" />
-    <link rel="stylesheet" href="admin.css?v=2.2" />
+    <link rel="stylesheet" href="admin.css?v=2.3" />
   </head>
   <body>
     <main class="admin-shell">
@@ -45,6 +45,7 @@
             <span class="refresh-icon" aria-hidden="true">↻</span>
             立即刷新
           </button>
+          <button id="admin-sign-out" class="refresh-button" type="button" hidden>退出后台</button>
         </div>
       </header>
 
@@ -234,6 +235,57 @@
       </footer>
     </main>
 
-    <script src="admin.js?v=2.2" defer></script>
+    <p id="account-action-feedback" role="status" class="account-action-feedback" hidden></p>
+
+    <dialog id="admin-token-dialog" class="admin-dialog" aria-labelledby="admin-token-title">
+      <form method="dialog">
+        <h2 id="admin-token-title">管理员登录</h2>
+        <p>账号 <strong>admin</strong></p>
+        <label for="admin-token-input">管理员密码</label>
+        <input id="admin-token-input" type="password" autocomplete="current-password" required autofocus />
+        <p>默认密码见服务器的 <code>data/admin_password.txt</code>。</p>
+        <div class="admin-dialog-actions">
+          <button class="action-btn" value="cancel" formnovalidate>取消</button>
+          <button class="action-btn reset-btn" value="submit">登录</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="admin-reset-dialog" class="admin-dialog" aria-labelledby="admin-reset-title">
+      <form id="admin-reset-form">
+        <h2 id="admin-reset-title">重置登录密码</h2>
+        <p>账号 <strong id="admin-reset-account"></strong></p>
+        <label for="admin-new-password">新密码（至少 8 位）</label>
+        <input id="admin-new-password" type="password" autocomplete="new-password" minlength="8" required autofocus />
+        <p id="admin-reset-error" class="admin-dialog-error" role="alert" hidden></p>
+        <div class="admin-dialog-actions">
+          <button id="admin-reset-cancel" class="action-btn" type="button">取消</button>
+          <button id="admin-reset-submit" class="action-btn reset-btn" type="submit">确认重置</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="admin-mute-dialog" class="admin-dialog" aria-labelledby="admin-mute-title">
+      <form id="admin-mute-form">
+        <h2 id="admin-mute-title">设置禁言</h2>
+        <p>用户 <strong id="admin-mute-account"></strong></p>
+        <label id="admin-mute-duration-field" for="admin-mute-duration">
+          禁言时长
+          <select id="admin-mute-duration">
+            <option value="5">5 分钟</option>
+            <option value="15" selected>15 分钟</option>
+            <option value="60">1 小时</option>
+            <option value="1440">24 小时</option>
+          </select>
+        </label>
+        <p id="admin-mute-error" class="admin-dialog-error" role="alert" hidden></p>
+        <div class="admin-dialog-actions">
+          <button id="admin-mute-cancel" class="action-btn" type="button">取消</button>
+          <button id="admin-mute-submit" class="action-btn reset-btn" type="submit">确认禁言</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script src="admin.js?v=2.4" defer></script>
   </body>
 </html>

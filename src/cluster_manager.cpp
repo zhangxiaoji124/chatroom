@@ -204,7 +204,7 @@ void ClusterManager::broadcast_event(const std::string& type, const json& data) 
 bool ClusterManager::persist_message_and_broadcast(const std::string& type,
                                                    const json& data,
                                                    int is_read,
-                                                   bool* inserted_out) {
+                                                   bool* inserted_out, const json* wire_data) {
     if (inserted_out != nullptr) *inserted_out = false;
     if (outbox_storage_ == nullptr) return false;
 
@@ -220,7 +220,7 @@ bool ClusterManager::persist_message_and_broadcast(const std::string& type,
         {"event_id", event_id},
         {"origin_node_id", node_id_},
         {"type", type},
-        {"data", data},
+        {"data", wire_data ? *wire_data : data},
         {"ts", created_at}
     };
 
@@ -453,8 +453,14 @@ bool ClusterManager::handle_incoming_event(const std::string& event_id,
     }
 
     // 本地回调分发
-    if (dispatcher_) {
-        dispatcher_(type, data);
+    try {
+        if (dispatcher_) dispatcher_(type, data);
+    } catch (...) {
+        std::lock_guard<std::mutex> lock(dedup_mutex_);
+        seen_event_ids_.erase(event_id);
+        const auto entry = std::find(seen_event_order_.begin(), seen_event_order_.end(), event_id);
+        if (entry != seen_event_order_.end()) seen_event_order_.erase(entry);
+        throw;
     }
     return true;
 }

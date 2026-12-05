@@ -490,7 +490,41 @@ bool StorageManager::create_tables_and_indexes() {
         execute_sql("ROLLBACK;");
         return false;
     }
-    return true;
+    return execute_sql(R"(
+        CREATE TABLE IF NOT EXISTS user_mutes (
+            nickname TEXT PRIMARY KEY,
+            muted_until INTEGER NOT NULL
+        );
+    )") && record_migration(8, "persistent_user_mutes");
+}
+
+bool StorageManager::set_mute(const std::string& nickname, int64_t until) {
+    std::lock_guard<std::mutex> lock(db_mutex_);
+    const char* sql = until > 0
+        ? "INSERT INTO user_mutes(nickname, muted_until) VALUES(?, ?) "
+          "ON CONFLICT(nickname) DO UPDATE SET muted_until=excluded.muted_until"
+        : "DELETE FROM user_mutes WHERE nickname=?";
+    sqlite3_stmt* raw = nullptr;
+    if (!db_ || sqlite3_prepare_v2(db_, sql, -1, &raw, nullptr) != SQLITE_OK) return false;
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(raw, sqlite3_finalize);
+    sqlite3_bind_text(stmt.get(), 1, nickname.c_str(), -1, SQLITE_TRANSIENT);
+    if (until > 0) sqlite3_bind_int64(stmt.get(), 2, until);
+    return sqlite3_step(stmt.get()) == SQLITE_DONE;
+}
+
+std::optional<int64_t> StorageManager::muted_until(const std::string& nickname) const {
+    std::lock_guard<std::mutex> lock(db_mutex_);
+    sqlite3_stmt* raw = nullptr;
+    if (!db_ || sqlite3_prepare_v2(db_,
+            "SELECT muted_until FROM user_mutes WHERE nickname=?", -1, &raw, nullptr) != SQLITE_OK) {
+        return std::nullopt;
+    }
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(raw, sqlite3_finalize);
+    sqlite3_bind_text(stmt.get(), 1, nickname.c_str(), -1, SQLITE_TRANSIENT);
+    const int result = sqlite3_step(stmt.get());
+    if (result == SQLITE_ROW) return sqlite3_column_int64(stmt.get(), 0);
+    if (result == SQLITE_DONE) return 0;
+    return std::nullopt;
 }
 
 bool StorageManager::init() {
@@ -696,7 +730,7 @@ bool StorageManager::save_message_with_outbox(
     std::string channel = "global";
     if (!group_name.empty()) {
         channel = "group";
-    } else if (msg_type == "dm") {
+    } else if (msg_type == "dm" || (msg_type == "file" && !to_user.empty())) {
         channel = "dm";
     }
 

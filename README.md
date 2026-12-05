@@ -172,6 +172,7 @@ python scripts/launch_cluster.py
 启动成功后，即可直接访问：
 - **客户端统一入口**：[http://127.0.0.1:8000](http://127.0.0.1:8000)
 - **管理控制台**：[http://127.0.0.1:8000/admin.html](http://127.0.0.1:8000/admin.html)
+ - 管理后台仅支持从服务器本机使用回环地址访问。单机默认使用 [本机后台](http://127.0.0.1:8080/admin.html)。管理员账号固定为 `admin`，与聊天账号独立。首次启动会随机生成管理员密码，保存在服务端 `data/admin_password.txt`；可用 `CHATROOM_ADMIN_TOKEN` 配置管理员密码。在线用户和注册账号都可设置定时禁言或提前解除。共用同一 SQLite 数据库的节点使用相同的禁言状态。
 - **网关集群健康状态**：[http://127.0.0.1:8000/api/gateway/status](http://127.0.0.1:8000/api/gateway/status)
 
 ---

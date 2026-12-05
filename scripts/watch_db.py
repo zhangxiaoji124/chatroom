@@ -25,6 +25,7 @@ import json
 import sqlite3
 import os
 import functools
+from admin_auth import admin_password
 
 print = functools.partial(print, flush=True)
 
@@ -76,16 +77,24 @@ def format_record(r):
     return f"{COLOR_GRAY}[{time_str}]{COLOR_RESET} {action_tag} #{msg_id} {COLOR_BOLD}{from_user}{COLOR_RESET} ➔ {dest}: {body}"
 
 def watch_via_api(host, port, tail_count):
+    if host not in ("127.0.0.1", "localhost", "::1", "[::1]"):
+        print("请在服务器本机用回环地址访问数据库监控接口。")
+        return
+    if host == "::1":
+        host = "[::1]"
     base_url = f"http://{host}:{port}"
     changes_url = f"{base_url}/api/db/changes"
     print_banner("HTTP API 实时轮询", changes_url)
+    password = admin_password()
+    headers = {"User-Agent": "DbWatcher/1.0", "X-Admin-Token": password}
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     last_id = 0
     # 首先获取当前最大 ID 或初始记录
     try:
         url = f"{changes_url}?limit={tail_count}" if tail_count > 0 else f"{changes_url}?limit=1"
-        req = urllib.request.Request(url, headers={"User-Agent": "DbWatcher/1.0"})
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        req = urllib.request.Request(url, headers=headers)
+        with opener.open(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             records = data.get("records", [])
             if tail_count > 0:
@@ -96,14 +105,19 @@ def watch_via_api(host, port, tail_count):
                 print(f"{COLOR_YELLOW}--- 开始监听实时变动 ---{COLOR_RESET}\n")
             elif records:
                 last_id = max(r.get("id", 0) for r in records)
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 403):
+            print("无法访问管理接口，请在服务器本机确认管理员密码。")
+            return
+        raise
     except Exception as e:
         print(f"{COLOR_YELLOW}[提示] 初始连接服务器 ({base_url}) 未就绪: {e}，将持续重试...{COLOR_RESET}")
 
     while True:
         try:
             req_url = f"{changes_url}?since_id={last_id}&limit=50"
-            req = urllib.request.Request(req_url, headers={"User-Agent": "DbWatcher/1.0"})
-            with urllib.request.urlopen(req, timeout=3) as resp:
+            req = urllib.request.Request(req_url, headers=headers)
+            with opener.open(req, timeout=3) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 new_records = data.get("records", [])
                 for r in new_records:
