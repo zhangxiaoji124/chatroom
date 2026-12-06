@@ -3,30 +3,22 @@
 #include <mutex>
 #include <unordered_map>
 #include <functional>
+#include "chat/session_transport.hpp"
 #include "chat/types.hpp"
 
 namespace httplib { namespace ws { class WebSocket; } }
 
 namespace chat {
 
-// WsHandler：负责 WebSocket 连接注册、消息分发与广播。
-//
-// 服务器端模型（cpp-httplib master）：
-//   svr.WebSocket("/ws", handler) 中，handler 在自己的线程里
-//   用 `while (ws.read(msg)) { ... }` 阻塞式读取每条消息。
-//   因此每个 WebSocket 对象在 read 循环存活期间有效。
-//
-// 职责：
-//  - register_ws(unregister_ws)：昵称 -> ws::WebSocket* 映射
-//  - handle_text：把一条来自某用户的消息交给 sink（落库+终端打印）并广播
-//  - broadcast / broadcast_raw：给所有已注册连接发文本帧
+// 为 WebSocket 和 TCP 会话提供共享的消息分发与广播。
 class WsHandler {
 public:
     using MessageSink = std::function<void(const ChatMessage&)>;
 
     void set_message_sink(MessageSink sink);
 
-    // 注册/更新 昵称 -> WebSocket。同一昵称重复注册会覆盖。
+    // 会话返回前必须注销回调。
+    void register_connection(const std::string& nickname, FrameSender send);
     void register_ws(const std::string& nickname, void* ws);
 
     // 移除昵称对应的连接。
@@ -54,7 +46,7 @@ public:
 private:
     MessageSink sink_;
     mutable std::mutex mutex_;
-    std::unordered_map<std::string, void*> conns_;  // nickname -> ws::WebSocket*
+    std::unordered_map<std::string, FrameSender> conns_;
 };
 
 } // namespace chat

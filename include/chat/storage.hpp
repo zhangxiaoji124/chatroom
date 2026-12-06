@@ -60,6 +60,8 @@ public:
     std::vector<json> get_recent_messages(std::size_t limit = 50,
                                           const std::string& channel = "",
                                           const std::string& group = "");
+    // Authorization and the bounded text query share the database lock.
+    std::optional<json> agent_history(const std::string& requester, const std::string& group);
     std::size_t message_count();
     uint64_t duplicate_message_count() const;
 

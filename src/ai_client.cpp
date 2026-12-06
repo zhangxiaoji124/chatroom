@@ -205,16 +205,17 @@ struct CurlResult {
 };
 
 std::string make_curl_config(std::string_view url, const std::string& api_key,
-                             const TemporaryFilePair& files) {
+                             const TemporaryFilePair& files, bool post) {
     std::string config = "url = " + curl_config_quote(url) + "\n";
-    if (!api_key.empty()) {
-        config += "request = \"POST\"\n"
-                  "header = " + curl_config_quote("Authorization: Bearer " + api_key) +
-                  "\nheader = \"Content-Type: application/json\"\n"
-                  "data-binary = " + curl_config_quote("@" + files.request_path.generic_string()) + "\n";
+    if (post) {
+        config += "request = \"POST\"\nheader = \"Content-Type: application/json\"\n";
+        if (!api_key.empty()) {
+            config += "header = " + curl_config_quote("Authorization: Bearer " + api_key) + "\n";
+        }
+        config += "data-binary = " + curl_config_quote("@" + files.request_path.generic_string()) + "\n";
     }
     return config + "output = " + curl_config_quote(files.response_path.generic_string()) +
-           "\nconnect-timeout = 4\nmax-time = " + (api_key.empty() ? "7" : "30") +
+           "\nconnect-timeout = 4\nmax-time = " + (post ? "30" : "7") +
            "\nmax-filesize = 524288\n"
            "silent\nshow-error\nwrite-out = \"\\n%{http_code}\"\n";
 }
@@ -225,7 +226,7 @@ CurlResult run_curl(std::string_view url, const std::string& api_key,
     CurlResult result;
     TemporaryFilePair files;
 
-    if (!api_key.empty()) {
+    if (!request_body.empty()) {
         std::ofstream request(files.request_path,
                               std::ios::binary | std::ios::trunc);
         request.write(request_body.data(),
@@ -283,7 +284,7 @@ CurlResult run_curl(std::string_view url, const std::string& api_key,
     stdin_read.reset();
     output_write.reset();
 
-    const std::string config = make_curl_config(url, api_key, files);
+    const std::string config = make_curl_config(url, api_key, files, !request_body.empty());
 
     const bool config_written = write_all(stdin_write.get(), config);
     stdin_write.reset();
@@ -295,7 +296,7 @@ CurlResult run_curl(std::string_view url, const std::string& api_key,
     }
 
     const DWORD wait_result = WaitForSingleObject(
-        process_handle.get(), api_key.empty() ? kPublicSourceProcessTimeoutMs : kCurlProcessTimeoutMs);
+        process_handle.get(), request_body.empty() ? kPublicSourceProcessTimeoutMs : kCurlProcessTimeoutMs);
     if (wait_result == WAIT_TIMEOUT) {
         result.timed_out = true;
         TerminateProcess(process_handle.get(), 1);
@@ -319,7 +320,7 @@ CurlResult run_curl(std::string_view url, const std::string& api_key,
                     const std::string& request_body) {
     CurlResult result;
     TemporaryFilePair files;
-    if (!api_key.empty()) {
+    if (!request_body.empty()) {
         std::ofstream request(files.request_path, std::ios::binary | std::ios::trunc);
         request.write(request_body.data(), static_cast<std::streamsize>(request_body.size()));
         if (!request) {
@@ -357,7 +358,7 @@ CurlResult run_curl(std::string_view url, const std::string& api_key,
     result.launched = true;
     ::close(input_pipe[0]);
     ::close(output_pipe[1]);
-    const std::string config = make_curl_config(url, api_key, files);
+    const std::string config = make_curl_config(url, api_key, files, !request_body.empty());
 
     if (!write_all(input_pipe[1], config)) {
         ::close(input_pipe[1]);
@@ -457,24 +458,14 @@ std::string load_deepseek_api_key(const std::filesystem::path& path) {
     return key;
 }
 
-AiCompletionResult request_deepseek_completion(const std::string& api_key,
-                                               const json& messages) {
-    if (api_key.empty()) {
-        return {false, {}, "DeepSeek API key is not configured"};
-    }
-
-    const json request{{"model", "deepseek-flash"},
-                       {"messages", messages},
-                       {"thinking", {{"type", "disabled"}}},
-                       {"max_tokens", 1800},
-                       {"stream", false}};
-    const CurlResult curl = run_curl(
-        "https://api.deepseek.com/chat/completions", api_key, request.dump());
+static AiCompletionResult request_completion(std::string_view endpoint, const std::string& api_key,
+                                             const json& request) {
+    const CurlResult curl = run_curl(endpoint, api_key, request.dump());
     if (!curl.launched) {
         return {false, {}, curl.diagnostic};
     }
     if (curl.timed_out) {
-        return {false, {}, "DeepSeek request timed out"};
+        return {false, {}, "Model request timed out"};
     }
     if (curl.exit_code != 0) {
         return {false, {}, "curl failed: " + curl.diagnostic};
@@ -483,7 +474,7 @@ AiCompletionResult request_deepseek_completion(const std::string& api_key,
         const std::string status = curl.http_status
                                        ? std::to_string(*curl.http_status)
                                        : "unknown";
-        return {false, {}, "DeepSeek returned HTTP " + status};
+        return {false, {}, "Model returned HTTP " + status};
     }
 
     try {
@@ -491,25 +482,43 @@ AiCompletionResult request_deepseek_completion(const std::string& api_key,
         const auto choices = response.find("choices");
         if (choices == response.end() || !choices->is_array() ||
             choices->empty()) {
-            return {false, {}, "DeepSeek response has no choices"};
+            return {false, {}, "Model response has no choices"};
         }
         const auto message = choices->at(0).find("message");
         if (message == choices->at(0).end() || !message->is_object()) {
-            return {false, {}, "DeepSeek response has no message"};
+            return {false, {}, "Model response has no message"};
         }
         const auto content = message->find("content");
         if (content == message->end() || !content->is_string()) {
-            return {false, {}, "DeepSeek response has no text content"};
+            return {false, {}, "Model response has no text content"};
         }
         std::string reply = trim_ascii(content->get<std::string>());
         if (reply.empty()) {
-            return {false, {}, "DeepSeek returned an empty response"};
+            return {false, {}, "Model returned an empty response"};
         }
         return {true, std::move(reply), {}};
     } catch (const json::exception& error) {
-        return {false, {}, std::string{"cannot parse DeepSeek response: "} +
+        return {false, {}, std::string{"cannot parse Model response: "} +
                                error.what()};
     }
+}
+
+AiCompletionResult request_deepseek_completion(const std::string& api_key, const json& messages) {
+    if (api_key.empty()) return {false, {}, "DeepSeek API key is not configured"};
+    return request_completion("https://api.deepseek.com/chat/completions", api_key, {
+        {"model", "deepseek-flash"}, {"messages", messages}, {"thinking", {{"type", "disabled"}}},
+        {"max_tokens", 1800}, {"stream", false}
+    });
+}
+
+AiCompletionResult request_agent_completion(std::string_view endpoint, const std::string& model,
+                                            const std::string& reasoning_effort, const json& messages) {
+    json request{
+        {"model", model}, {"messages", messages}, {"max_tokens", 1000}, {"temperature", 0},
+        {"stream", false}
+    };
+    if (!reasoning_effort.empty()) request["reasoning_effort"] = reasoning_effort;
+    return request_completion(endpoint, "", request);
 }
 
 } // namespace chat

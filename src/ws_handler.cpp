@@ -4,14 +4,6 @@
 
 #include <utility>
 
-namespace {
-
-static httplib::ws::WebSocket* to_ws(void* pointer) {
-    return static_cast<httplib::ws::WebSocket*>(pointer);
-}
-
-} // namespace
-
 namespace chat {
 
 void WsHandler::set_message_sink(MessageSink sink) {
@@ -20,8 +12,15 @@ void WsHandler::set_message_sink(MessageSink sink) {
 }
 
 void WsHandler::register_ws(const std::string& nickname, void* ws) {
+    register_connection(nickname, [socket = static_cast<httplib::ws::WebSocket*>(ws)](
+                                      const std::string& payload) {
+        return socket->send(payload);
+    });
+}
+
+void WsHandler::register_connection(const std::string& nickname, FrameSender send) {
     std::lock_guard<std::mutex> lock(mutex_);
-    conns_[nickname] = ws;
+    conns_[nickname] = std::move(send);
 }
 
 void WsHandler::unregister_ws(const std::string& nickname) {
@@ -49,12 +48,10 @@ void WsHandler::broadcast(const ChatMessage& msg) {
 }
 
 void WsHandler::broadcast_raw(const std::string& json_str) {
-    // Keep registration changes serialized with sends. In particular, a
-    // background AI broadcast cannot retain a WebSocket pointer after its
-    // connection handler has unregistered it and returned.
+    // Serialize sends with unregistration so callbacks stay within session lifetime.
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = conns_.begin(); it != conns_.end();) {
-        if (!to_ws(it->second)->send(json_str)) {
+        if (!it->second(json_str)) {
             it = conns_.erase(it);
         } else {
             ++it;
@@ -69,7 +66,7 @@ bool WsHandler::send_raw(const std::string& nickname,
     if (it == conns_.end()) {
         return false;
     }
-    if (to_ws(it->second)->send(json_str)) {
+    if (it->second(json_str)) {
         return true;
     }
     conns_.erase(it);

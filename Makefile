@@ -30,7 +30,7 @@ APPTGT   := build/ChatroomApp.exe
 ADMINTGT := build/ChatroomAdminApp.exe
 .DEFAULT_GOAL := all
 
-SRCS := src/main.cpp src/server.cpp src/ai_client.cpp src/user_manager.cpp src/ws_handler.cpp src/storage.cpp src/rate_limiter.cpp src/cluster_manager.cpp src/external_services.cpp
+SRCS := src/main.cpp src/server.cpp src/tcp_server.cpp src/ai_client.cpp src/user_manager.cpp src/ws_handler.cpp src/storage.cpp src/rate_limiter.cpp src/cluster_manager.cpp src/external_services.cpp
 OBJS := $(SRCS:src/%.cpp=build/%.o)
 SQLITEOBJ := build/sqlite3.o
 

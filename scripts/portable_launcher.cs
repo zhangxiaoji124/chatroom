@@ -15,6 +15,8 @@ using System.Windows.Forms;
 internal static class PortableLauncher
 {
     private const int DefaultPort = 8080;
+    private const int TcpHttpPort = 18080;
+    private const int DefaultTcpPort = 18090;
     private const string ResourceName = "Chatroom.Payload";
 
     [STAThread]
@@ -33,6 +35,17 @@ internal static class PortableLauncher
                 if (!int.TryParse(args[1], out port) || port < 1024 || port > 65535)
                     throw new ArgumentException("端口必须在 1024–65535 之间。");
                 StartHost(port);
+                return 0;
+            }
+            if (args.Length == 4 && args[0] == "--host-tcp")
+            {
+                int webPort, tcpPort;
+                IPAddress bindAddress;
+                if (!int.TryParse(args[1], out webPort) || !int.TryParse(args[2], out tcpPort) ||
+                    webPort < 1024 || webPort > 65535 || tcpPort < 1024 || tcpPort > 65535 || webPort == tcpPort ||
+                    !IPAddress.TryParse(args[3], out bindAddress) || bindAddress.AddressFamily != AddressFamily.InterNetwork)
+                    throw new ArgumentException("请指定不同的 HTTP、TCP 端口以及要绑定的 IPv4 地址。");
+                using (StartHost(webPort, tcpPort, bindAddress.ToString())) { }
                 return 0;
             }
             if (args.Length != 0) return 2;
@@ -107,15 +120,41 @@ internal static class PortableLauncher
         catch (WebException) { return false; }
     }
 
-    private static Process StartHost(int port)
+    private static bool TcpReady(string host, int port)
     {
-        if (ChatroomReady(port)) return null;
+        try
+        {
+            using (var client = TcpChatConnection.Connect(host, port, 400, 650))
+            {
+                client.Send(TcpChatConnection.Frame("online_users"));
+                var reply = client.Read();
+                object kind, message;
+                return reply.TryGetValue("type", out kind) && Equals(kind, "error") &&
+                       reply.TryGetValue("msg", out message) && Equals(message, "请先登录");
+            }
+        }
+        catch (SocketException) { return false; }
+        catch (IOException) { return false; }
+        catch (ArgumentException) { return false; }
+        catch (InvalidOperationException) { return false; }
+    }
+
+    private static Process StartHost(int port, int tcpPort = 0, string bindAddress = "127.0.0.1")
+    {
+        var probeHost = bindAddress == "0.0.0.0" ? "127.0.0.1" : bindAddress;
+        if (ChatroomReady(port))
+        {
+            if (tcpPort == 0) return null;
+            throw new InvalidOperationException("HTTP 端口已有聊天室运行。可用「原生 TCP 连接」连接已启动的房间。");
+        }
         var root = InstallRoot();
         Install(root);
         var server = Process.Start(new ProcessStartInfo
         {
             FileName = Path.Combine(root, "chatroom_server_v2.exe"),
-            Arguments = port.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            Arguments = tcpPort == 0 ? port.ToString(System.Globalization.CultureInfo.InvariantCulture) :
+                        string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                                      "--port {0} --tcp-port {1} --tcp-host {2}", port, tcpPort, bindAddress),
             WorkingDirectory = root,
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -123,7 +162,7 @@ internal static class PortableLauncher
         var deadline = DateTime.UtcNow.AddSeconds(10);
         while (!server.HasExited && DateTime.UtcNow < deadline)
         {
-            if (ChatroomReady(port)) return server;
+            if (ChatroomReady(port) && (tcpPort == 0 || TcpReady(probeHost, tcpPort))) return server;
             Thread.Sleep(150);
         }
         if (!server.HasExited) server.Kill();
@@ -139,6 +178,19 @@ internal static class PortableLauncher
         if (!Uri.TryCreate(value, UriKind.Absolute, out uri) || string.IsNullOrEmpty(uri.Host) ||
             (uri.Scheme != "http" && uri.Scheme != "https") || !string.IsNullOrEmpty(uri.UserInfo))
             throw new ArgumentException("请输入有效地址，例如 192.168.1.20:8080。");
+        return uri;
+    }
+
+    private static Uri ParseTcpAddress(string text)
+    {
+        var value = text.Trim();
+        if (value.IndexOf("://", StringComparison.Ordinal) < 0) value = "tcp://" + value;
+        Uri uri;
+        if (!Uri.TryCreate(value, UriKind.Absolute, out uri) || uri.Scheme != "tcp" ||
+            string.IsNullOrEmpty(uri.Host) || uri.HostNameType == UriHostNameType.IPv6 ||
+            uri.Port == 0 || !string.IsNullOrEmpty(uri.UserInfo) || uri.AbsolutePath != "/" ||
+            uri.Query.Length != 0 || uri.Fragment.Length != 0)
+            throw new ArgumentException("请输入主机名或 IPv4 地址，例如 192.168.1.20:18090。");
         return uri;
     }
 
@@ -169,14 +221,15 @@ internal static class PortableLauncher
         });
     }
 
-    private static string LocalAddresses()
+    private static string LocalAddresses(int port)
     {
         return string.Join("、", NetworkInterface.GetAllNetworkInterfaces()
             .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up &&
                               adapter.NetworkInterfaceType != NetworkInterfaceType.Loopback)
             .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses)
-            .Where(entry => entry.Address.AddressFamily == AddressFamily.InterNetwork)
-            .Select(entry => entry.Address + ":" + DefaultPort).Distinct());
+            .Where(entry => entry.Address.AddressFamily == AddressFamily.InterNetwork &&
+                            !entry.Address.ToString().StartsWith("169.254."))
+            .Select(entry => entry.Address + ":" + port).Distinct());
     }
 
     private static void RunWindow()
@@ -184,25 +237,39 @@ internal static class PortableLauncher
         using (var window = new Form
         {
             Text = "Chatroom · 便携版",
-            ClientSize = new Size(460, 245),
+            ClientSize = new Size(520, 320),
             FormBorderStyle = FormBorderStyle.FixedDialog,
             MaximizeBox = false,
             StartPosition = FormStartPosition.CenterScreen,
             AutoScaleMode = AutoScaleMode.Dpi,
         })
         {
-            var address = new TextBox { Left = 20, Top = 66, Width = 313 };
-            var join = new Button { Text = "连接主机", Left = 343, Top = 63, Width = 95, Height = 29 };
-            var host = new Button { Text = "在本机开房", Left = 20, Top = 115, Width = 126, Height = 31 };
-            var status = new Label { Left = 20, Top = 161, Width = 418, Height = 66,
-                Text = "加入已有聊天室需要对方的地址。两台设备请使用同一个服务器。" };
+            var address = new TextBox { Left = 20, Top = 63, Width = 478 };
+            var join = new Button { Text = "打开网页客户端", Left = 256, Top = 100, Width = 242, Height = 34 };
+            var tcpJoin = new Button { Text = "原生 TCP 连接", Left = 20, Top = 100, Width = 224, Height = 34 };
+            var host = new Button { Text = "网页开房", Left = 256, Top = 202, Width = 242, Height = 34 };
+            var tcpHost = new Button { Text = "原生 TCP 开房", Left = 20, Top = 202, Width = 224, Height = 34 };
+            var lanEnabled = new CheckBox { Left = 20, Top = 165, Width = 478,
+                Text = "允许其他主机通过局域网连接原生 TCP" };
+            var status = new Label { Left = 20, Top = 248, Width = 478, Height = 62,
+                Text = "原生 TCP 默认端口 18090。局域网演示请使用测试账号。" };
             window.Controls.AddRange(new Control[]
             {
-                new Label { Left = 20, Top = 22, Width = 420, Height = 34,
-                    Text = "输入服务端 IP 和端口，例如 192.168.1.20:8000" },
-                address, join, host, status,
+                new Label { Left = 20, Top = 22, Width = 478, Height = 34,
+                    Text = "输入对方提供的主机地址和端口，例如 192.168.1.20:18090" },
+                address, join, tcpJoin, host, tcpHost, lanEnabled, status,
             });
-            window.AcceptButton = join;
+            window.AcceptButton = tcpJoin;
+            tcpJoin.Click += delegate
+            {
+                try
+                {
+                    var remote = ParseTcpAddress(address.Text);
+                    using (var client = new PortableTcpClient(remote.IdnHost, remote.Port < 0 ? DefaultTcpPort : remote.Port))
+                        client.ShowDialog(window);
+                }
+                catch (Exception ex) { MessageBox.Show(window, ex.Message, "连接失败"); }
+            };
             join.Click += delegate
             {
                 try { OpenAddress(ParseAddress(address.Text)); }
@@ -217,12 +284,30 @@ internal static class PortableLauncher
                     using (await System.Threading.Tasks.Task.Run(() => StartHost(DefaultPort))) { }
                     var local = new Uri("http://127.0.0.1:" + DefaultPort);
                     address.Text = local.AbsoluteUri;
-                    var lan = LocalAddresses();
+                    var lan = LocalAddresses(DefaultPort);
                     status.Text = "本机服务运行中。局域网地址：" + (lan.Length == 0 ? "请用 ipconfig 查看" : lan);
                     OpenAddress(local);
                 }
                 catch (Exception ex) { status.Text = ex.Message; }
                 finally { host.Enabled = true; }
+            };
+            tcpHost.Click += async delegate
+            {
+                tcpHost.Enabled = false;
+                var share = lanEnabled.Checked;
+                status.Text = "正在启动本机原生 TCP 服务…";
+                try
+                {
+                    using (await System.Threading.Tasks.Task.Run(() => StartHost(
+                        TcpHttpPort, DefaultTcpPort, share ? "0.0.0.0" : "127.0.0.1"))) { }
+                    address.Text = "127.0.0.1:" + DefaultTcpPort;
+                    var lan = share ? LocalAddresses(DefaultTcpPort) : address.Text;
+                    status.Text = (share ? "发给同学的 TCP 地址：" : "本机 TCP 地址：") + lan;
+                    using (var client = new PortableTcpClient("127.0.0.1", DefaultTcpPort))
+                        client.ShowDialog(window);
+                }
+                catch (Exception ex) { status.Text = ex.Message; }
+                finally { tcpHost.Enabled = true; }
             };
             Application.Run(window);
         }

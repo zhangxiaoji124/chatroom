@@ -1057,7 +1057,7 @@ function updateChannelUI() {
   messageInput.placeholder = inDm
     ? `私聊 ${activeDm}… (支持 Markdown / 粘贴图片)`
     : inGroup
-      ? `发消息到群 ${activeGroup}… (支持 Markdown / 粘贴图片)`
+      ? `发消息到群 ${activeGroup}… 输入 @Agent 总结可整理群聊`
       : "输入消息… (支持 Markdown / 代码块 / 粘贴图片 / /help 指令)";
   stickerButton.disabled = !composerEnabled;
   stickerButton.title = "选择表情包";

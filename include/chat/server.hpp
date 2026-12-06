@@ -21,7 +21,7 @@ public:
     ~ChatServer();
 
     // 启动服务器（阻塞，直到收到退出信号；Ctrl+C 退出）。
-    void run();
+    bool run(int tcp_port = 0, const std::string& tcp_host = "127.0.0.1");
 
     // 线程安全地停止监听，使 run() 返回并由析构流程回收后台资源。
     void stop();
@@ -52,6 +52,8 @@ private:
 
     // 注册所有 HTTP + WebSocket 路由（含集群接口 /api/cluster/*）。
     void setup_routes();
+    void handle_session(const std::string& client_ip, int client_port,
+                        const FrameReader& read, const FrameSender& send);
     // 消息落库（持久化至 SQLite 与 data/messages.jsonl）+ 控制台打印。
     void persist_and_log(const ChatMessage& msg);
 };

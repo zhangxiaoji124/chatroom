@@ -29,9 +29,10 @@ def main():
                     archive.write(asset, asset.relative_to(ROOT).as_posix())
         subprocess.run([
             str(csc), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
-            "/codepage:65001", "/r:System.IO.Compression.dll",
+            "/codepage:65001", "/r:System.IO.Compression.dll", "/r:System.Web.Extensions.dll",
             "/resource:" + str(payload) + ",Chatroom.Payload", "/out:" + str(output),
             str(ROOT / "scripts/portable_launcher.cs"),
+            str(ROOT / "scripts/portable_tcp_client.cs"),
         ], check=True)
     print(output)
 

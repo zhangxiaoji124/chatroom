@@ -1,5 +1,6 @@
 #include "chat/server.hpp"
 #include <cstdlib>
+#include <charconv>
 #include <iostream>
 #include <vector>
 #include <string>
@@ -8,6 +9,13 @@
 #include <chrono>
 #include <csignal>
 #include <thread>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 std::atomic<bool> shutdown_requested{false};
@@ -18,17 +26,41 @@ void handle_shutdown_signal(int) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+#ifdef _WIN32
+    DWORD console_mode = 0;
+    if (GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &console_mode)) {
+        SetConsoleOutputCP(CP_UTF8);
+    }
+#endif
     int port = 8080;
     if (const char* env_p = std::getenv("PORT")) {
         port = std::atoi(env_p);
     }
 
     std::string node_id;
+    int tcp_port = 0;
+    std::string tcp_host = "127.0.0.1";
     std::vector<std::string> peers;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--peers" && i + 1 < argc) {
+        if (arg == "--tcp-port" || arg == "--tcp-host") {
+            if (i + 1 >= argc) {
+                std::cerr << arg << " requires a value\n";
+                return 2;
+            }
+            const std::string value = argv[++i];
+            if (arg == "--tcp-host") {
+                tcp_host = value;
+            } else {
+                const auto end = value.data() + value.size();
+                const auto parsed = std::from_chars(value.data(), end, tcp_port);
+                if (parsed.ec != std::errc{} || parsed.ptr != end || tcp_port < 0 || tcp_port > 65535) {
+                    std::cerr << "--tcp-port must be between 0 and 65535\n";
+                    return 2;
+                }
+            }
+        } else if (arg == "--peers" && i + 1 < argc) {
             std::string peers_str = argv[++i];
             std::stringstream ss(peers_str);
             std::string item;
@@ -43,6 +75,8 @@ int main(int argc, char* argv[]) {
             port = std::atoi(argv[++i]);
         } else if (arg == "-h" || arg == "--help") {
             std::cout << "Usage: chatroom_server_v2 [port] [--node-id <id>] [--peers <url1,url2,...>] [--peer <url>]\n";
+            std::cout << "  --tcp-port <port>  Enable native TCP (0 disables it)\n"
+                         "  --tcp-host <IPv4> Bind native TCP (default 127.0.0.1)\n";
             return 0;
         } else if (i == 1 && arg[0] != '-') {
             int p = std::atoi(argv[1]);
@@ -78,8 +112,9 @@ int main(int argc, char* argv[]) {
     std::signal(SIGTERM, handle_shutdown_signal);
 
     std::atomic<bool> server_finished{false};
+    bool server_ok = false;
     std::thread server_thread([&] {
-        server.run();
+        server_ok = server.run(tcp_port, tcp_host);
         server_finished.store(true);
     });
 
@@ -91,5 +126,5 @@ int main(int argc, char* argv[]) {
         server.stop();
     }
     if (server_thread.joinable()) server_thread.join();
-    return 0;
+    return server_ok ? 0 : 1;
 }

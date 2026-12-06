@@ -66,7 +66,13 @@
 
 ### Windows 便携版
 
-`python scripts/build_portable.py` 将已编译的 Windows 服务端和网页打包为 `build/Chatroom-Portable.exe`。Windows 10/11 x64 上双击打开。连接现有服务时填写服务端地址和端口。选择「在本机开房」时启动本机独立实例，默认端口 8080，数据目录为 `%LOCALAPPDATA%\ChatroomStandalone\data`。便携包不包含原实例账号、聊天记录、上传文件或 AI 密钥。
+Windows 10/11 x64 下载 `chatroom.exe` 后双击打开。单文件内置原生 TCP 客户端、服务端和网页资源。
+
+- 加入同学的原生 TCP 房间时，填写对方提供的 IPv4 地址或主机名和端口，例如 `192.168.1.20:18090`，点「原生 TCP 连接」，再登录或注册。
+- 自己开房时，勾选「允许其他主机通过局域网连接原生 TCP」，再点「原生 TCP 开房」。把启动器显示的同网段地址发给同学。若 Windows 防火墙提示，按所在网络的授权允许专用网络访问 TCP 18090。原生 TCP 使用明文传输，适合受信实验网络。
+- 使用 WebSocket 网页版时，填写对方的 HTTP/HTTPS 地址，再点「打开网页客户端」。TCP 开房的网页入口默认是 HTTP 18080，单独「网页开房」默认使用 HTTP 8080。
+
+可用 `python scripts/build_portable.py --output build/chatroom.exe` 从本地已编译服务端生成整合包。房间数据保存在 `%LOCALAPPDATA%\ChatroomStandalone\data`，包内只内置程序和网页资源。
 
 让另一台设备加入已有聊天室时，两台设备应访问同一个服务器地址。局域网或私有 VPN 上，连接方需要服务端 IP、监听端口以及注册账号。Windows 防火墙需要允许服务端对应端口的入站连接。远端浏览器通过普通 HTTP 可以收发文字和图片，录音需要浏览器认可的 HTTPS 安全上下文。
 
@@ -164,6 +170,17 @@ mingw32-make -j4
 ---
 
 ## 🏃 运行方式
+
+### 课程实验：原生 TCP 与群聊 Agent
+
+在项目根目录启动原生 TCP 监听，并在另一终端运行交互客户端。
+
+```powershell
+.\build\chatroom_server_v2.exe --port 18080 --tcp-port 18090
+python scripts/tcp_client.py --port 18090
+```
+
+客户端使用 4 字节网络字节序长度头和 UTF-8 JSON。TCP 与网页客户端可以在同一服务实例互发消息。群内发送 `@Agent 提取待办` 即可观察真实 SQLite 读取记录与回复。协议字段、模型配置和课程验收步骤见 [TCP 接口与 Agent](docs/course_tcp_protocol.md)。
 
 ### 模式 A：一键启动分布式集群（推荐）
 运行集群编排脚本，同时启动 3 个 C++ 节点（端口 8080, 8081, 8082）与 1 个透明负载均衡网关（端口 8000）：

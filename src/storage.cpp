@@ -888,6 +888,41 @@ std::vector<json> StorageManager::get_recent_messages(std::size_t limit,
     return list;
 }
 
+std::optional<json> StorageManager::agent_history(const std::string& requester, const std::string& group) {
+    std::lock_guard lock(db_mutex_);
+    if (!db_ || requester.empty()) return std::nullopt;
+    if (!group.empty() && group_rows(db_, group_role_query, {group, requester}).empty()) {
+        return std::nullopt;
+    }
+    // Return only live text in the authorized conversation, with no attachments or credentials.
+    constexpr auto sql = R"(
+        SELECT from_user, substr(text, 1, 500), timestamp FROM (
+            SELECT from_user, text, timestamp, id FROM messages
+            WHERE channel = ?1 AND (?2 = '' OR group_name = ?2) AND msg_type = ?3
+              AND text <> '' AND text <> '[消息已撤回]'
+              AND COALESCE(json_extract(raw_json, '$.agent'), 0) = 0
+            ORDER BY timestamp DESC, id DESC LIMIT 31
+        ) ORDER BY timestamp, id;
+    )";
+    sqlite3_stmt* raw = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &raw, nullptr) != SQLITE_OK) return std::nullopt;
+    const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> stmt(raw, sqlite3_finalize);
+    sqlite3_bind_text(raw, 1, group.empty() ? "global" : "group", -1, SQLITE_STATIC);
+    sqlite3_bind_text(raw, 2, group.data(), static_cast<int>(group.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_text(raw, 3, group.empty() ? "chat" : "group_chat", -1, SQLITE_STATIC);
+    json rows = json::array();
+    int result;
+    while ((result = sqlite3_step(raw)) == SQLITE_ROW) {
+        const auto field = [raw](int col) {
+            const auto* value = reinterpret_cast<const char*>(sqlite3_column_text(raw, col));
+            return value ? std::string(value, sqlite3_column_bytes(raw, col)) : std::string{};
+        };
+        rows.push_back({{"from", field(0)}, {"text", field(1)}, {"ts", sqlite3_column_int64(raw, 2)}});
+    }
+    if (result != SQLITE_DONE) return std::nullopt;
+    return rows;
+}
+
 std::vector<json> StorageManager::dm_history(const std::string& user, const std::string& peer,
                                              std::size_t limit) {
     std::lock_guard<std::mutex> lock(db_mutex_);
